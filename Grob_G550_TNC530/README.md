@@ -12,7 +12,7 @@ The coordinate reference is the [Fusion G550 machine definition](./GROB%20G550.m
 
 If you select a Fusion machine definition, configure B for continuous rotation. The post accepts both wrapped and unbounded B angles and uses the definition's measured offsets, travel limits and simulation model.
 
-Indexed machining uses `PLANE AXIAL`, which requires the PLANE software option and FCL 3 on the iTNC 530. The post commands both table angles explicitly and transforms the cutting coordinates for the operation's XY orientation. This handles the top face at A−90° with a nonzero B angle. Simultaneous machining defaults to `FUNCTION TCPM F TCP AXIS POS PATHCTRL AXIS` and `FUNCTION RESET TCPM`. Turn off **Use function TCPM** to output `M128` and `M129`. [HEIDENHAIN programming manual, PLANE AXIAL](https://content.heidenhain.de/doku/tnc_guide/pdf_files/iTNC530/60642x-04/bhb/737759-23.pdf#page=506) · [Autodesk discussion of the horizontal A/B table on the iTNC 530](https://forums.autodesk.com/t5/fusion-manufacture-forum/incorrect-plane-spatial-post-output-on-heidenhain-horizontal/td-p/13939833)
+Indexed machining uses `PLANE AXIAL`, which requires the PLANE software option and FCL 3 on the iTNC 530. The post commands both table angles explicitly and transforms the cutting coordinates for the operation's XY orientation. This handles the top face at A−90° with a nonzero B angle. Simultaneous machining defaults to `FUNCTION TCPM F TCP AXIS POS PATHCTRL AXIS` and `FUNCTION RESET TCPM`. Turn off **Use function TCPM** to output `M128` and `M129`. [HEIDENHAIN programming manual, PLANE AXIAL](https://content.heidenhain.de/doku/tnc_guide/pdf_files/iTNC530/60642x-04/bhb/737759-23.pdf#page=506)
 
 ### Choosing the indexed attitude
 
@@ -123,6 +123,8 @@ Gun drilling with coolant requires a fixed drilling orientation for each hole (3
 GROB lists `M57` as through-spindle coolant with the DS check omitted, together with work-area flushing. The M-function table does not identify the DS signal or its trip condition. The automatic flushing option issues `M52` and `M53` separately so the usual through-spindle monitoring applies.
 
 ## First prove-out
+
+[G550 PP Commisioning](./commissioning/README.md) exercises the G550 in numbered stages, with a mandatory stop before each test. Set up WCS 1 (preset table row 1) in clear air before running. The guide describes the required clearances, tool assignments and optional stages.
 
 The post has been exercised in Autodesk's post engine. Physical commissioning is still required. GROB's M-function table describes `M48` as a tool retract with G-reset. The retract endpoint, any A/B travel and the control modes cleared depend on the installed machine sequence and are unspecified in that table.
 
