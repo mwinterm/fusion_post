@@ -162,6 +162,33 @@ properties = {
     value      : "default",
     scope      : "operation"
   },
+  linearTuningTolerance: {
+    title: "Linear tolerance (mm)", description: "Cycle 332 Q396 in millimeters. Zero uses the selected mode preset.",
+    group: "tuning", order: 9, type: "number", value: 0, scope: "operation"
+  },
+  rotaryTuningTolerance: {
+    title: "Rotary tolerance (deg)", description: "Cycle 332 Q397 in degrees for TCPM. Zero uses the selected mode preset.",
+    group: "tuning", order: 10, type: "number", value: 0, scope: "operation"
+  },
+  tableLoadClass: {
+    title: "Table load class", description: "Cycle 331 for the combined workpiece and fixture mass. Applies to the entire NC program.",
+    group: "preferences", type: "enum", values: [
+      {title: "Use machine setting", id: "0"}, {title: "Up to 270 kg", id: "1"},
+      {title: "Over 270 to 540 kg", id: "2"}, {title: "Over 540 to 800 kg", id: "3"}
+    ], value: "0", scope: "post"
+  },
+  parkYAtEnd: {
+    title: "Park Y at program end", description: "After retracting and clamping at neutral, park at machine Y +555 mm with M91.",
+    group: "preferences", type: "boolean", value: false, scope: "post"
+  },
+  useCycle205: {
+    title: "Use Cycle 205 for deep drilling", description: "Use native universal pecking for full-retract deep drilling. Off selects Cycle 200.",
+    group: "preferences", type: "boolean", value: false, scope: "post"
+  },
+  fullExtraction: {
+    title: "Use 100% extraction (M42)", description: "Use M42 instead of M41 when automatic extraction starts. Requires the fitted option.",
+    group: "preferences", type: "boolean", value: false, scope: "post"
+  },
   writeVersion: {
     title      : "Write version",
     description: "Write the numeric CPS revision in the NC header.",
@@ -414,7 +441,7 @@ var settings = {
 // fixed settings
 var useCycl247 = true; // use CYCL 247 for work offset
 var useCycl7 = false; // use CYCL 7 for work offset
-var useCycl205 = false; // use CYCL 205 for universal pecking
+var grobSpindleLimit = 12000;
 
 // collected state
 var radiusCompensationTable = new Table(
@@ -520,7 +547,7 @@ function onOpen() {
   writeSeparator();
 
   inspectionStartProgram();
-  writeBlock(mFormat.format(126)); // take the shortest path on the cyclic B axis
+  writeBlock(mFormat.format(127)); // establish the rotary mode before the first tool call
   onCommand(COMMAND_STOP_SPINDLE);
   writeBlock(mFormat.format(9)); // establish dry state even when the first tool is a probe
   setMachiningAuxiliaries(COOLANT_OFF, true);
@@ -528,16 +555,33 @@ function onOpen() {
   if (tcp.isSupportedByMachine) {
     setTCP(false, true);
   }
+  setDatumShift(new Vector(0, 0, 0));
   cancelWorkPlane(true);
   validateCommonParameters();
+  var loadClass = getProperty("tableLoadClass");
+  if (loadClass != "0") {
+    validate(/^[1-3]$/.test(loadClass), localize("Invalid G550 table load class."));
+    writeBlock("CYCL DEF 331 Gewichtsbeladung" + EOL_ + formatQword("Q1591", loadClass, "TABLE LOAD CLASS"));
+  }
 }
 
 var activeTuningMode;
-function writeTuningMode(mode) {
+var activeTuningOverride;
+function writeTuningMode(mode, linearTolerance, rotaryTolerance) {
   validate(/^[0-3]$/.test(mode), subst(localize("Invalid GROB Cycle 332 tuning mode '%1'."), mode));
-  // Omit optional Q396 and Q397 to use the GROB presets for this mode.
-  writeBlock("CYCL DEF 332 Tuning" + EOL_ + formatQword("Q395", mode, "TUNING MODE"));
+  var words = ["CYCL DEF 332 Tuning", formatQword("Q395", mode, "TUNING MODE")];
+  var tolerances = [linearTolerance, rotaryTolerance];
+  for (var i = 0; i < tolerances.length; ++i) {
+    var value = tolerances[i];
+    if (value !== undefined && value !== 0) {
+      validate(isFinite(value) && value > 0 && ratioFormat.getResultingValue(value) > 0,
+        localize("Cycle 332 tolerances must be positive at 0.001 resolution, or zero for the mode preset."));
+      words.push(formatQword(i == 0 ? "Q396" : "Q397", ratioFormat.format(value), i == 0 ? "TOLERANCE MM" : "ROTARY TOLERANCE DEG"));
+    }
+  }
+  writeBlock(words.join(EOL_));
   activeTuningMode = mode;
+  activeTuningOverride = words.length > 2;
 }
 
 function onSection() {
@@ -573,10 +617,7 @@ function onSection() {
       }
     }
     writeRetract(Z); // retract to safe plane
-    if (isFirstSection()) {
-      setWorkPlane(new Vector(0, 0, 0));
-      forceABC();
-    } else if (newWorkPlane || insertToolCall) {
+    if (!isFirstSection() && (newWorkPlane || insertToolCall)) {
       cancelWorkPlane(forceSectionRestart);
     }
   }
@@ -621,7 +662,8 @@ function onSection() {
 
   // Establish tuning after any M48/tool change and before the approach.
   var tuningMode = currentSection.getProperty("operationTuningMode", "default");
-  writeTuningMode(tuningMode == "default" ? getProperty("tuningMode") : tuningMode);
+  writeTuningMode(tuningMode == "default" ? getProperty("tuningMode") : tuningMode,
+    currentSection.getProperty("linearTuningTolerance", 0), currentSection.getProperty("rotaryTuningTolerance", 0));
 
   // prepositioning
   applyCoolantPressure(sectionPressures[currentSection.getId()]);
@@ -660,9 +702,24 @@ function onDwell(seconds) {
   writeBlock("CYCL DEF 9.1 DWELL", secFormat.format(seconds));
 }
 
+function checkedSpindleSpeed(rpm) {
+  var machineLimit = machineConfiguration.getMaximumSpindleSpeed();
+  var limit = machineLimit > 0 ? Math.min(machineLimit, grobSpindleLimit) : grobSpindleLimit;
+  validate(isFinite(rpm) && rpm >= 0 && rpm <= limit,
+    subst(localize("Commanded spindle speed %1 RPM exceeds the G550 operating range (0 to %2 RPM)."), rpm, limit));
+  return rpm;
+}
+
+function formatToolSpindleSpeed(tool, rpm) {
+  if (tool.type == TOOL_PROBE) {
+    return getProperty("outputSpindleSpeedForProbing") ? sOutput.format(checkedSpindleSpeed(50)) : "";
+  }
+  return sOutput.format(checkedSpindleSpeed(rpm));
+}
+
 function onSpindleSpeed(spindleSpeed) {
   writeBlock("TOOL CALL", getSpindleAxisLetter(machineConfiguration.getSpindleAxis()),
-    tool.type == TOOL_PROBE ? getProperty("outputSpindleSpeedForProbing") ? sOutput.format(50) : "" : sOutput.format(spindleSpeed)
+    formatToolSpindleSpeed(tool, spindleSpeed)
   );
 }
 
@@ -804,7 +861,7 @@ function onClose() {
   var lastOptional = optionalSection;
   optionalSection = false;
   setTCP(false, lastOptional && tcp.isSupportedByMachine);
-  if (lastOptional || activeTuningMode != "0") {
+  if (lastOptional || activeTuningMode != "0" || activeTuningOverride) {
     writeTuningMode("0"); // restore Standard even if the last operation was skipped
   }
   if (lastOptional) {
@@ -820,6 +877,13 @@ function onClose() {
   }
   writeRetract(Z);
   setWorkPlane(new Vector(0, 0, 0), true); // return to neutral and clamp the table
+  if (getProperty("parkYAtEnd")) {
+    var parkY = toPreciseUnit(555, MM);
+    var travel = machineConfiguration.getAxisY().getRange();
+    validate(travel.isNonRange() || (parkY >= travel.minimum && parkY <= travel.maximum), localize("Y +555 mm park is outside the selected machine travel."));
+    writeBlock("L", "Y" + xyzFormat.format(parkY), "R0 FMAX M91");
+    machineSimulation({y:parkY, coordinates:MACHINE});
+  }
   writeBlock(mFormat.format(127)); // cancel shortest path traverse
   if (inspection.results) {
     inspectionRecord("END");
@@ -992,33 +1056,28 @@ function validateCommonParameters() {
 
 function validateToolData() {
   var _default = 99999;
-  var _maximumSpindleRPM = machineConfiguration.getMaximumSpindleSpeed() > 0 ? machineConfiguration.getMaximumSpindleSpeed() :
-    settings.maximumSpindleRPM == undefined ? _default : settings.maximumSpindleRPM;
-  var _maximumToolNumber = machineConfiguration.isReceived() && machineConfiguration.getNumberOfTools() > 0 ? machineConfiguration.getNumberOfTools() :
-    settings.maximumToolNumber == undefined ? _default : settings.maximumToolNumber;
   var _maximumToolLengthOffset = settings.maximumToolLengthOffset == undefined ? _default : settings.maximumToolLengthOffset;
   var _maximumToolDiameterOffset = settings.maximumToolDiameterOffset == undefined ? _default : settings.maximumToolDiameterOffset;
 
   var header = ["Detected maximum values are out of range.", "Maximum values:"];
   var warnings = {
-    toolNumber    : {msg:"Tool number value exceeds the maximum value for tool: " + EOL, max:" Tool number: " + _maximumToolNumber, values:[]},
     lengthOffset  : {msg:"Tool length offset value exceeds the maximum value for tool: " + EOL, max:" Tool length offset: " + _maximumToolLengthOffset, values:[]},
-    diameterOffset: {msg:"Tool diameter offset value exceeds the maximum value for tool: " + EOL, max:" Tool diameter offset: " + _maximumToolDiameterOffset, values:[]},
-    spindleSpeed  : {msg:"Spindle speed exceeds the maximum value for operation: " + EOL, max:" Spindle speed: " + _maximumSpindleRPM, values:[]}
+    diameterOffset: {msg:"Tool diameter offset value exceeds the maximum value for tool: " + EOL, max:" Tool diameter offset: " + _maximumToolDiameterOffset, values:[]}
   };
 
   var toolIds = [];
   for (var i = 0; i < getNumberOfSections(); ++i) {
     var section = getSection(i);
-    if (toolIds.indexOf(section.getTool().getToolId()) === -1) { // loops only through sections which have a different tool ID
-      var toolNumber = section.getTool().number;
+    var toolNumber = section.getTool().number;
+    if (!getProperty("toolAsName")) {
+      validate(toolNumber >= 0 && toolNumber <= 30000 && Math.floor(toolNumber) == toolNumber,
+        subst(localize("Tool number %1 is outside the iTNC 530 range 0-30000."), toolNumber));
+    }
+    if (toolIds.indexOf(section.getTool().getToolId()) === -1) {
       var lengthOffset = section.getTool().lengthOffset;
       var diameterOffset = section.getTool().diameterOffset;
       var comment = section.getParameter("operation-comment", "");
 
-      if (toolNumber > _maximumToolNumber && !getProperty("toolAsName")) {
-        warnings.toolNumber.values.push(SP + toolNumber + EOL);
-      }
       if (lengthOffset > _maximumToolLengthOffset) {
         warnings.lengthOffset.values.push(SP + "Tool " + toolNumber + " (" + comment + "," + " Length offset: " + lengthOffset + ")" + EOL);
       }
@@ -1027,18 +1086,8 @@ function validateToolData() {
       }
       toolIds.push(section.getTool().getToolId());
     }
-    // loop through all sections regardless of tool id for idenitfying spindle speeds
-
-    // identify if movement ramp is used in current toolpath, use ramp spindle speed for comparisons
-    var ramp = section.getMovements() & ((1 << MOVEMENT_RAMP) | (1 << MOVEMENT_RAMP_ZIG_ZAG) | (1 << MOVEMENT_RAMP_PROFILE) | (1 << MOVEMENT_RAMP_HELIX));
-    var _sectionSpindleSpeed = Math.max(section.getTool().spindleRPM, ramp ? section.getTool().rampingSpindleRPM : 0, 0);
-    if (_sectionSpindleSpeed > _maximumSpindleRPM) {
-      warnings.spindleSpeed.values.push(SP + section.getParameter("operation-comment", "") + " (" + _sectionSpindleSpeed + " RPM" + ")" + EOL);
-    }
   }
 
-  // sort lists by tool number
-  warnings.toolNumber.values.sort(function(a, b) {return a - b;});
   warnings.lengthOffset.values.sort(function(a, b) {return a.localeCompare(b);});
   warnings.diameterOffset.values.sort(function(a, b) {return a.localeCompare(b);});
 
@@ -1480,14 +1529,18 @@ function defineMachine() {
     return; // retain the setup's calibrated offsets, limits and simulation model
   }
 
-  var aAxis = createAxis({coordinate:0, table:true, axis:[1, 0, 0], range:[-180, 45], preference:-1, tcp:true});
+  var aAxis = createAxis({coordinate:0, table:true, axis:[1, 0, 0], range:[-180, 45], preference:-1, tcp:true, rapidFeed:toRad(9000), maximumFeed:toRad(9000)});
   // B rotates continuously. This range formats NC angles through each full turn.
-  var bAxis = createAxis({coordinate:1, table:true, axis:[0, 1, 0], range:[0, 360], cyclic:true, tcp:true});
+  var bAxis = createAxis({coordinate:1, table:true, axis:[0, 1, 0], range:[0, 360], cyclic:true, tcp:true, rapidFeed:toRad(18000), maximumFeed:toRad(18000)});
   machineConfiguration = new MachineConfiguration(aAxis, bAxis);
   // GROB G550.mch machine coordinates: X and Z on the head, Y on the table.
-  machineConfiguration.setAxisX(createAxis({actuator:"linear", coordinate:0, table:false, axis:[1, 0, 0], range:[toPreciseUnit(-400, MM), toPreciseUnit(400, MM)]}));
-  machineConfiguration.setAxisY(createAxis({actuator:"linear", coordinate:1, table:true, axis:[0, 1, 0], range:[toPreciseUnit(-370, MM), toPreciseUnit(650, MM)]}));
-  machineConfiguration.setAxisZ(createAxis({actuator:"linear", coordinate:2, table:false, axis:[0, 0, 1], range:[toPreciseUnit(85, MM), toPreciseUnit(1105, MM)]}));
+  machineConfiguration.setAxisX(createAxis({actuator:"linear", coordinate:0, table:false, axis:[1, 0, 0], range:[toPreciseUnit(-400, MM), toPreciseUnit(400, MM)],
+    rapidFeed:toPreciseUnit(65000, MM), maximumFeed:toPreciseUnit(65000, MM)}));
+  machineConfiguration.setAxisY(createAxis({actuator:"linear", coordinate:1, table:true, axis:[0, 1, 0], range:[toPreciseUnit(-370, MM), toPreciseUnit(650, MM)],
+    rapidFeed:toPreciseUnit(50000, MM), maximumFeed:toPreciseUnit(50000, MM)}));
+  machineConfiguration.setAxisZ(createAxis({actuator:"linear", coordinate:2, table:false, axis:[0, 0, 1], range:[toPreciseUnit(85, MM), toPreciseUnit(1105, MM)],
+    rapidFeed:toPreciseUnit(80000, MM), maximumFeed:toPreciseUnit(80000, MM)}));
+  machineConfiguration.setMaximumSpindleSpeed(grobSpindleLimit);
   machineConfiguration.setVendor("GROB");
   machineConfiguration.setModel("G550");
   machineConfiguration.setMultiAxisFeedrate(FEED_FPM, 9999.99, INVERSE_MINUTES, 0.5, 1);
@@ -1582,7 +1635,7 @@ function writeToolCall(tool, insertToolCall) {
     writeToolBlock(
       "TOOL CALL", getProperty("toolAsName") ? "\"" + (tool.description.toUpperCase()) + "\"" : tool.number,
       getSpindleAxisLetter(machineConfiguration.getSpindleAxis()),
-      tool.type == TOOL_PROBE ? getProperty("outputSpindleSpeedForProbing") ? sOutput.format(50) : "" : sOutput.format(spindleSpeed)
+      formatToolSpindleSpeed(tool, spindleSpeed)
     );
     forceWorkPlane(); // re-establish the incoming operation's plane even when A/B are unchanged
     writeBlock(mFormat.format(126)); // re-establish shortest path for the cyclic B axis after the G-reset
@@ -1893,7 +1946,8 @@ function setMachiningAuxiliaries(coolant, running, force) {
     }
     var active = running && (mode == "running" || auxiliaryFollowsCoolant(mode, coolant));
     if (force || state[auxiliary.property] !== active) {
-      writeBlock(mFormat.format(active ? auxiliary.on : auxiliary.off));
+      var onCode = auxiliary.property == "extractionMode" && getProperty("fullExtraction") ? 42 : auxiliary.on;
+      writeBlock(mFormat.format(active ? onCode : auxiliary.off));
       state[auxiliary.property] = active;
     }
   }
@@ -2846,6 +2900,7 @@ function positionABC(abc, force) {
   var c = cOutput.format(abc.z);
   if (a || b || c) {
     writeRetract(Z);
+    writeBlock(mFormat.format(47)); // OEM tunnel clearance, preserving datum shift and tilted plane
     onCommand(COMMAND_UNLOCK_MULTI_AXIS);
     writeBlock("L", a, b, c, "R0 FMAX", mFormat.format(94));
     setCurrentABC(abc); // required for machine simulation
@@ -2980,6 +3035,7 @@ function onMoveToSafeRetractPosition() {
 
 /** Rotate axes to new position above reentry position */
 function onRotateAxes(_x, _y, _z, _a, _b, _c) {
+  writeBlock(mFormat.format(47)); // reconfigure at the tunnel entrance
   // position rotary axes
   xOutput.disable();
   yOutput.disable();
@@ -3082,6 +3138,21 @@ function writeDrillCycle(cycle, x, y, z) {
     switch (cycleType) {
     case "drilling":// G81 style
     case "counter-boring":
+      if (currentSection.getParameter("operation:cycle_isSpotDrill", 0) == 1 ||
+          tool.type == TOOL_DRILL_CENTER || tool.type == TOOL_DRILL_SPOT) {
+        // Use diameter mode only for a matching conical tip and an explicit CAM diameter target.
+        var targetDiameter = currentSection.getParameter("operation:toChamferDiameter", 0);
+        var bottomMode = currentSection.getParameter("operation:bottomHeight_mode", "");
+        var diameterAtDepth = 2 * cycle.depth * Math.tan(tool.taperAngle / 2);
+        var useDiameter = bottomMode.toLowerCase().indexOf("diameter") != -1 &&
+          xyzFormat.getResultingValue(targetDiameter) > 0 && targetDiameter <= tool.diameter &&
+          tool.tipDiameter == 0 && !xyzFormat.areDifferent(targetDiameter, diameterAtDepth);
+        writeBlock(["CYCL DEF 240 CENTERING", Q200, formatQword("Q343", useDiameter ? 1 : 0, "SELECT DEPTH/DIA."),
+          useDiameter ? formatQword("Q201", 0, "DEPTH") : Q201,
+          formatQword("Q344", useDiameter ? xyzFormat.format(-targetDiameter) : 0, "DIAMETER"),
+          Q206, Q211, Q203, Q204].join(EOL_));
+        break;
+      }
       writeBlock(["CYCL DEF 200 " + localize("DRILLING"), Q200, Q201, Q206, Q202, Q210, Q203, Q204, Q211].join(EOL_));
       break;
     case "chip-breaking":
@@ -3093,14 +3164,16 @@ function writeDrillCycle(cycle, x, y, z) {
       break;
     case "deep-drilling":
       Q202 = formatQword("Q202", xyzFormat.format(cycle.incrementalDepth), "INFEED DEPTH");
-      var Q258 = formatQword("Q258", xyzFormat.format(0.5), "UPPER ADV. STOP DIST.");
-      var Q259 = formatQword("Q259", xyzFormat.format(1), "LOWER ADV. STOP DIST.");
-      var Q257 = formatQword("Q257", xyzFormat.format(5), "DEPTH FOR CHIP BRKNG");
-      var Q256 = formatQword("Q256", xyzFormat.format((cycle.chipBreakDistance != undefined) ? cycle.chipBreakDistance : machineParameters.chipBreakingDistance), "DIST. FOR CHIP BRKNG");
-      var Q379 = formatQword("Q379", "0", "STARTING POINT");
-
-      if (useCycl205) {
-        writeBlock(["CYCL DEF 205 " + localize("UNIVERSAL PECKING"), Q200, Q201, Q206, Q202, Q203, Q204, Q212, Q205, Q258, Q259, Q257, Q256, Q211, Q379].join(EOL_));
+      if (getProperty("useCycle205")) {
+        var Q258 = formatQword("Q258", xyzFormat.format(toPreciseUnit(0.5, MM)), "UPPER ADV. STOP DIST.");
+        var Q259 = formatQword("Q259", xyzFormat.format(toPreciseUnit(1, MM)), "LOWER ADV. STOP DIST.");
+        var Q257 = formatQword("Q257", 0, "FULL RETRACT PECKS");
+        var Q256 = formatQword("Q256", xyzFormat.format(toPreciseUnit(0.2, MM)), "DIST. FOR CHIP BRKNG");
+        var Q379 = formatQword("Q379", 0, "STARTING POINT");
+        var Q253 = formatQword("Q253", feedFormat.format(cycle.feedrate), "F PRE-POSITIONING");
+        Q208 = formatQword("Q208", cycle.retractFeedrate > 0 ? feedFormat.format(cycle.retractFeedrate) : "MAX", "RETRACT FEED RATE");
+        writeBlock(["CYCL DEF 205 " + localize("UNIVERSAL PECKING"), Q200, Q201, Q206, Q202, Q203, Q204, Q212, Q205,
+          Q258, Q259, Q257, Q256, Q211, Q379, Q253, Q208, formatQword("Q395", 0, "TOOL TIP DEPTH")].join(EOL_));
       } else {
         writeBlock(["CYCL DEF 200 " + localize("DRILLING"), Q200, Q201, Q206, Q202, Q210, Q203, Q204, Q211].join(EOL_));
       }
@@ -3112,8 +3185,8 @@ function writeDrillCycle(cycle, x, y, z) {
       var Q253 = formatQword("Q253", feedFormat.format(cycle.positioningFeedrate), "F PRE-POSITIONING");
       Q208 = formatQword("Q208", feedFormat.format(cycle.retractFeedrate), "RETRACT FEED RATE");
       var Q426 = formatQword("Q426", cycle.stopSpindle ? 5 : (tool.clockwise ? 3 : 4), "DIR. OF SPINDLE ROT.");
-      var Q427 = formatQword("Q427", rpmFormat.format(cycle.positioningSpindleSpeed ? cycle.positioningSpindleSpeed : tool.spindleRPM), "ENTRY EXIT SPEED");
-      var Q428 = formatQword("Q428", rpmFormat.format(tool.spindleRPM), "DRILLING SPEED");
+      var Q427 = formatQword("Q427", rpmFormat.format(checkedSpindleSpeed(cycle.positioningSpindleSpeed || tool.spindleRPM)), "ENTRY EXIT SPEED");
+      var Q428 = formatQword("Q428", rpmFormat.format(checkedSpindleSpeed(tool.spindleRPM)), "DRILLING SPEED");
       var Q429 = formatQword("Q429", coolantCode.on, "COOLANT ON");
       var Q430 = formatQword("Q430", coolantCode.off, "COOLANT OFF");
       var Q435 = formatQword("Q435", xyzFormat.format(0), "DWELL DEPTH");

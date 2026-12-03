@@ -14,6 +14,8 @@ If you select a Fusion machine definition, configure B for continuous rotation. 
 
 Indexed machining uses `PLANE AXIAL`, which requires the PLANE software option and FCL 3 on the iTNC 530. The post commands both table angles explicitly and transforms the cutting coordinates for the operation's XY orientation. This handles the top face at A−90° with a nonzero B angle. Simultaneous machining defaults to `FUNCTION TCPM F TCP AXIS POS PATHCTRL AXIS` and `FUNCTION RESET TCPM`. Turn off **Use function TCPM** to output `M128` and `M129`. [HEIDENHAIN programming manual, PLANE AXIAL](https://content.heidenhain.de/doku/tnc_guide/pdf_files/iTNC530/60642x-04/bhb/737759-23.pdf#page=506)
 
+The supplied machine definition and the built-in configuration use rapid rates of 65/50/80 m/min for X/Y/Z and 9,000/18,000°/min for A/B. The HSK-A63 spindle is rated at 40 kW continuous, 52 kW intermittent and 83 Nm peak. The post checks commanded spindle speeds against 12,000 rpm, including Cycle 241 entry and drilling speeds. A lower limit in the selected machine definition takes precedence. Numeric tool IDs from 0 to 30,000 are independent of magazine pocket count. T0 is reserved for an empty spindle.
+
 ### Choosing the indexed attitude
 
 With the G550 machine and its linked post selected in the setup, edit the operation and open **Post Process → Indexing → Indexed attitude**. The choice applies to that operation. [Autodesk post processor guide, operation properties](https://cam.autodesk.com/posts/posts/guides/Post%20Processor%20Training%20Guide.pdf)
@@ -30,7 +32,9 @@ For example, A−30° B+20° and A−150° B+200° give the same tool direction.
 
 **Preferences → GROB tuning mode** sets the program default for Cycle 332. It defaults to **Standard**. Under **Post Process → Machining accuracy → GROB tuning mode**, each operation defaults to **Use post setting**. Choose **Standard** (Q395=0), **Accurate (Genau)** (1), **Smooth (Sauber)** (2), or **Roughing (Schruppen)** (3) to override the program for that operation.
 
-The post writes the selected mode before each operation’s approach and restores Standard at program end. It omits Q396 and Q397 so the control uses the linear and rotary tolerance presets for the selected mode. Cycle 332 replaces the previous Cycle 32 smoothing output. See *GROB-Zyklen*, pp. 8–9.
+Each operation writes Cycle 332 before its approach. Under **Machining accuracy**, **Linear tolerance (mm)** sets Q396 and **Rotary tolerance (deg)** sets Q397 for TCPM. Leave either at 0 to omit that parameter and use the selected mode’s preset. Positive values use 0.001 mm or degree resolution. Both fields keep their stated units in inch programs. At program end the post restores **Standard** and its presets after a custom mode or tolerance. Cycle 332 controls GROB tuning.
+
+**Table load class** applies once per program before the first rotary move. **Use machine setting** leaves the installed B-axis drive tuning in effect. For a known combined fixture and workpiece mass, choose **Up to 270 kg**, **Over 270 to 540 kg** or **Over 540 to 800 kg**. These write Cycle 331 with Q1591=1, 2 or 3. The post leaves the class set at program end. Confirm the active class when the setup changes.
 
 ### Built-in post settings
 
@@ -61,7 +65,7 @@ Use these metric settings as the starting point for the G550. Fusion applies the
 | Fusion operation | G550 output |
 | --- | --- |
 | Retract and reset the working plane | `TOOL CALL Z` establishes the spindle axis at startup. The post uses `L M140 MB MAX` for spindle-axis retracts and `PLANE RESET STAY` to cancel the working plane without indexing A/B. Same-tool indexing and program-end parking use these standard commands. |
-| Index and cut | `M11` releases the rotary axes. `M10` clamps them for indexed cutting. They stay released during simultaneous motion. |
+| Index and cut | After the explicit tool-axis retract, `M47` retracts to the tunnel entrance and preserves the datum shift and tilted plane. `M11` releases the axes for positioning and `M10` clamps them for indexed cutting. The axes stay released along simultaneous toolpaths. |
 | Tool change | After the standard retract, the post issues `PLANE RESET STAY`, `M48` and the numbered or named `TOOL CALL` on successive blocks, including for the first load. `M48` is reserved for GROB tool-change preparation. After the call the post reissues `M126` and the work plane, and sets the operation’s Cycle 332 tuning mode before the approach. **Preload tool** defaults to on and emits `TOOL DEF` for the next tool unless it is marked for manual change. For a hand-loaded tool, create the tool-table entry without a magazine pocket so the GROB control runs its loading routine. |
 | External flood coolant | Select **Flood** in the operation. In **Post Process → External flood pressure**, choose **Use post setting**, **Low** (`M8`) or **High** (`M17`). The program default is Low. The selected pressure also applies to indexed gun drilling and determines whether high-pressure extraction or washdown starts. |
 | Through-tool coolant | Select **Through tool** in the operation. In the operation’s **Post Process** tab, **Through-tool pressure** defaults to **Tool table definition (P3)**. Select **Use post setting** to inherit the program setting, or **Value** to specify a pressure for the operation. For Value, enter **Operation through-tool pressure (bar)** under **Custom pressure** as a whole number from **4 to 38**. **Use post setting** follows the NC program's pressure override when enabled and otherwise uses P3. |
@@ -69,7 +73,9 @@ Use these metric settings as the starting point for the G550. Fusion applies the
 | Enclosure extraction and work-area washdown | Two independent post properties control extraction (`M41` on, `M40` off) and washdown (`M52` on, `M53` off). Each defaults to no automatic control. See the modes below. |
 | Air | External air uses `M34` and through-tool air uses `M33` when the air option is fitted. Both use `M9` for off. |
 | Probing | `M22` and `M23` bracket probe operations. **Output spindle speed for probing** defaults to on and adds `S50` to the probe tool call. The post skips the spindle-start command for a probe. Turning the setting off omits `S50` and keeps the same `M22/M23` sequence. |
-| Program end | Coolant and spindle off, spindle retracted, A/B at zero, table clamped, `M30`. |
+| Program end | Coolant and spindle off, spindle retracted, A/B at zero and clamped. **Park Y at program end** optionally adds `L Y+555 R0 FMAX M91` in metric output before `M127` and `M30`. The default is off. Verify the entire machine-coordinate Y path for the installed setup before enabling it. |
+
+Startup explicitly cancels shortest-path mode (`M127`) and TCP, zeros the XYZ datum shift with Cycle 7 and issues `PLANE RESET STAY`. The first tool load precedes any commanded A/B index. GROB specifies that `M48` retracts to the tunnel entrance and clears the tilted-plane data and datum shift.
 
 After every tool load, the post recalculates the working plane from the incoming operation, even when both tools use identical A/B angles. For indexed work, it outputs `PLANE AXIAL` (`PLANE RESET STAY` at neutral), commands A/B and clamps the table before the first XYZ approach. The incoming operation also determines the rotation of the programmed XY coordinates.
 
@@ -78,6 +84,12 @@ To reload the same tool, insert **Manual NC → Force Tool Change** before the n
 Requesting **Manual NC → Tool Break Control**, **Manual NC → Measure Tool**, or **Break control** on a tool stops posting with a BLUM-specific message. The installed BLUM cycles still need to be documented. Ordinary tool changes post normally.
 
 Mist and pallet-change requests stop posting. On this machine `M25` means travel to the basic position. GROB cycle 320 assigns or exchanges a pallet and is excluded.
+
+## Centering and deep drilling
+
+For spot or center drilling the post uses Cycle 240. Depth mode (Q343=0) follows the programmed tip depth. An explicit Fusion diameter target uses diameter mode (Q343=1, Q344 negative) only when the conical tip geometry reproduces that diameter at the CAM depth. Verify that the tool table’s T-ANGLE matches the actual point angle before using diameter mode. Ordinary drilling and counterboring use Cycle 200.
+
+**Use Cycle 205 for deep drilling** selects universal pecking for full-retract deep drilling. It uses the CAM peck depth, reduction, minimum peck and retract feed. The default is off and uses Cycle 200. Chip breaking uses Cycle 203. Gun drilling uses the separate Cycle 241 logic described below.
 
 ## Workpiece probing and inspection
 
@@ -112,6 +124,8 @@ Choose a mode separately under **Enclosure extraction (suction)** and **Work-are
 | Any liquid coolant | Low-pressure flood and all high-pressure coolant modes. Air blast and dry cutting do not trigger this mode. |
 | While the program is running | The system runs during wet and dry operations, including probing. The post switches it off for programmed stops and at program end. |
 
+**Use 100% extraction (M42)** changes the automatic extraction start command from `M41` to `M42`. Enable it only on a machine fitted with that option. `M40` stops either mode. Manual extraction leaves the choice to the operator.
+
 Extraction controls the enclosure extractor. In Fusion, keep selecting the operation's cutting coolant normally. A program-run setting applies to programmed execution. The control or PLC handles an operator feed hold or abort.
 
 ## Through-tool pressure
@@ -120,14 +134,16 @@ With the pressure override enabled, GROB Cycle 330 sets `Q1540` to the selected 
 
 Gun drilling with coolant requires a fixed drilling orientation for each hole (3-axis or indexed 3+2). Fusion omits the pilot-depth event when it expands simultaneous toolpaths, so the post reports an error for that combination. With a through-tool pressure override, the post expands the indexed cycle into individual moves, starts Cycle 330 at pilot depth and switches coolant off before withdrawal. With the override off, standard through-tool Cycle 241 uses `Q429=7` and `Q430=9`.
 
-GROB lists `M57` as through-spindle coolant with the DS check omitted, together with work-area flushing. The M-function table does not identify the DS signal or its trip condition. The automatic flushing option issues `M52` and `M53` separately so the usual through-spindle monitoring applies.
+GROB lists a 5–40 bar high-pressure supply in the machine specification. The Cycle 330 programming range for this installation remains 4–38 bar in whole-bar increments. Commissioning uses 5 and 8 bar, within both ranges. GROB identifies `M57` as through-spindle coolant without pressure monitoring. Automatic coolant uses monitored `M7` or Cycle 330. Washdown is controlled separately with `M52/M53`.
 
 ## First prove-out
 
 [G550 PP Commisioning](./commissioning/README.md) exercises the G550 in numbered stages, with a mandatory stop before each test. Set up WCS 1 (preset table row 1) in clear air before running. The guide describes the required clearances, tool assignments and optional stages.
 
-The post has been exercised in Autodesk's post engine. Physical commissioning is still required. GROB's M-function table describes `M48` as a tool retract with G-reset. The retract endpoint, any A/B travel and the control modes cleared depend on the installed machine sequence and are unspecified in that table.
+Autodesk post-engine checks cover the emitted NC. Confirm the installed PLC’s tunnel retract, tool-change path, load-class dialog and any enabled machine-coordinate park during physical commissioning.
 
 Follow GROB's commissioning procedure for the installed machine. Establish the `M48` motion path with the work area clear before introducing a tall fixture or long tool. Confirm clearance for the production setup, the rotary limits and the installed PLANE/TCP options, then single-block an indexed air cut at **A−90° with B away from zero**. Verify the displayed angles, cutting location and return to neutral before trying a simultaneous path. For chip-heavy jobs, account for GROB's separate tunnel chip-clearing stroke before tool change (§3.1.3 of the tool management manual).
 
-Machine references used here are GROB *Bedienfelder* §§2.8.2, 2.10.1, 2.11 and 2.13, *M-Funktionen – G350/G550* revision 14_001, *GROB-Zyklen* cycles 320, 329, 330 and 332, *Werkzeugverwaltung* §§3.1.3 and 3.4.4–3.4.5 and the Fusion G550 machine definition above.
+Machine references used here are GROB *Bedienfelder* §§2.8.2, 2.10.1, 2.11 and 2.13, *M-Funktionen – G350/G550* revision 14_001, *GROB-Zyklen* cycles 320, 329, 330, 331 and 332, *Werkzeugverwaltung* §§3.1.3 and 3.4.4–3.4.5 and the Fusion G550 machine definition above.
+
+GROB *Postprozessorinformation*, G550 G1, pp. 5–15 and 27–34, supplies the spindle and axis ratings, tunnel-macro behavior, load classes, tolerance fields and NC examples.
