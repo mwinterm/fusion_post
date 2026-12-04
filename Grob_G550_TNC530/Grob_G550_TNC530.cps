@@ -57,7 +57,7 @@ var grobTuningModes = [
   {title:"Smooth (Sauber)", id:"2"},
   {title:"Roughing (Schruppen)", id:"3"}
 ];
-var grobTuningHelp = "Standard has the tightest linear contour tolerance. From tightest to loosest, the GROB presets are Standard (0 mm), Accurate (0.005 mm), Smooth (0.02 mm), and Roughing (0.1 mm). An operation can override the linear tolerance.";
+var grobTuningHelp = "Linear presets from tightest to loosest are Standard (0 mm), Accurate (0.005 mm), Smooth (0.020 mm) and Roughing (0.100 mm).";
 groupDefinitions = {
   indexing: {title:"Indexing", collapsed:false, order:1},
   conveyor: {title:"Chip conveyor", collapsed:false, order:2},
@@ -82,7 +82,7 @@ properties = {
   },
   chipConveyor: {
     title      : "Chip conveyor",
-    description: "Manual leaves the conveyor under operator or Manual NC control. On runs continuously. Off stops the conveyor. Timed repeats the on and off times below for this operation.",
+    description: "Timed runs the conveyor for the on time below, pauses for the off time, then repeats. The default cycle is 25 seconds on and 75 seconds off. On runs continuously, Off stops the conveyor, and Manual leaves it under operator or Manual NC control. Only Timed uses the two fields below.",
     group      : "conveyor",
     order      : 2,
     type       : "enum",
@@ -97,7 +97,7 @@ properties = {
   },
   chipConveyorOnTime: {
     title      : "Chip conveyor on time (s)",
-    description: "In Timed mode, enter how long the conveyor runs before each pause. Use 5 to 1000 whole seconds. The default is 25 seconds.",
+    description: "Run time per interval, in whole seconds (5 to 1000).",
     group      : "conveyor",
     order      : 3,
     type       : "integer",
@@ -107,7 +107,7 @@ properties = {
   },
   chipConveyorOffTime: {
     title      : "Chip conveyor off time (s)",
-    description: "In Timed mode, enter how long the conveyor pauses before starting again. Use 5 to 1000 whole seconds. The default is 75 seconds.",
+    description: "Pause between runs, in whole seconds (5 to 1000).",
     group      : "conveyor",
     order      : 4,
     type       : "integer",
@@ -131,7 +131,7 @@ properties = {
   },
   operationThroughToolPressure: {
     title      : "Through-tool pressure",
-    description: "With through-tool coolant, Tool table definition (P3) uses the active tool's pressure on the G550. Use post setting follows the NC program's pressure source. Choose Value to enter a pressure for this operation below.",
+    description: "Choose the pressure source when this operation uses through-tool coolant. Tool table definition (P3) reads the active tool's pressure on the G550. Use post setting inherits the NC program's choice of P3 or a fixed pressure. Only Value uses the bar field below, overriding the program for this operation.",
     group      : "coolantSelection",
     order      : 6,
     type       : "enum",
@@ -145,7 +145,7 @@ properties = {
   },
   operationThroughToolBar: {
     title      : "Operation through-tool pressure (bar)",
-    description: "When Through-tool pressure is set to Value, enter 4 to 38 bar in whole numbers. This overrides the NC program for this operation. P3 and Use post setting ignore this field.",
+    description: "For Value, enter a whole number from 4 to 38 bar.",
     group      : "coolantSelection",
     order      : 7,
     type       : "integer",
@@ -155,7 +155,7 @@ properties = {
   },
   operationTuningMode: {
     title      : "GROB tuning mode",
-    description: "Use post setting follows the NC program's Cycle 332 mode. Select a named mode to override it for this operation. Leave both tolerances at 0 to use the presets. " + grobTuningHelp,
+    description: "Use post setting inherits the NC program's Cycle 332 mode. Choose a named mode to use it for this operation. With both fields at 0, the machine uses the default linear and rotary tolerances for the selected or inherited mode. A positive value overrides only that tolerance. " + grobTuningHelp,
     group      : "tuning",
     order      : 8,
     type       : "enum",
@@ -164,11 +164,11 @@ properties = {
     scope      : "operation"
   },
   linearTuningTolerance: {
-    title: "Linear tolerance (mm, 0 = preset)", description: "Leave at 0 to use the selected tuning mode's linear preset. A positive value sets the allowed contour deviation in millimeters for this operation (Cycle 332 Q396). It also applies when the tuning mode is Use post setting.",
+    title: "Linear tolerance (mm, 0 = preset)", description: "Allowed contour deviation in mm (Q396). Zero keeps the preset.",
     group: "tuning", order: 9, type: "number", value: 0, scope: "operation"
   },
   rotaryTuningTolerance: {
-    title: "Rotary tolerance (deg, 0 = preset)", description: "Leave at 0 to use the machine's rotary preset. A positive value sets the allowed A/B angle deviation in degrees during TCPM motion (Cycle 332 Q397). The indexed table angle is set separately.",
+    title: "Rotary tolerance (deg, 0 = preset)", description: "Allowed A/B angle deviation in degrees during TCPM (Q397). Zero keeps the preset.",
     group: "tuning", order: 10, type: "number", value: 0, scope: "operation"
   },
   tableLoadClass: {
@@ -233,7 +233,7 @@ properties = {
   },
   useThroughToolPressure: {
     title      : "Through-tool pressure source",
-    description: "For operations set to Use post setting, choose the active tool's P3 pressure or the Through-tool pressure (bar) value below.",
+    description: "Use tool-table definition (P3) reads each active tool's pressure on the G550. Use post setting takes the fixed pressure from the field below. This choice applies to operations that also select Use post setting.",
     group      : "coolantSelection",
     order      : 1,
     type       : "enum",
@@ -247,7 +247,7 @@ properties = {
   },
   throughToolPressure: {
     title      : "Through-tool pressure (bar)",
-    description: "Program pressure in whole bar. Applies when both the program and the operation select Use post setting.",
+    description: "Fixed program pressure, in whole bar (4 to 38).",
     group      : "coolantSelection",
     order      : 2,
     type       : "integer",
