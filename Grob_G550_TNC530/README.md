@@ -32,7 +32,7 @@ For example, A−30° B+20° and A−150° B+200° give the same tool direction.
 
 **Preferences → GROB tuning mode** sets the program default for Cycle 332. It defaults to **Standard**. Under **Post Process → Machining accuracy → GROB tuning mode**, each operation defaults to **Use post setting**. Choose **Standard** (Q395=0), **Accurate (Genau)** (1), **Smooth (Sauber)** (2), or **Roughing (Schruppen)** (3) to override the program for that operation.
 
-Each operation writes Cycle 332 before its approach. Under **Machining accuracy**, **Linear tolerance (mm)** sets Q396 and **Rotary tolerance (deg)** sets Q397 for TCPM. Leave either at 0 to omit that parameter and use the selected mode’s preset. Positive values use 0.001 mm or degree resolution. Both fields keep their stated units in inch programs. At program end the post restores **Standard** and its presets after a custom mode or tolerance. Cycle 332 controls GROB tuning.
+Each operation writes Cycle 332 before its approach. Under **Machining accuracy**, **Linear tolerance (mm, 0 = preset)** sets Q396 and **Rotary tolerance (deg, 0 = preset)** sets Q397 for TCPM. Leave either at 0 to omit that parameter and use the selected mode’s preset. Positive values use 0.001 mm or degree resolution. Both fields keep their stated units in inch programs. At program end the post restores **Standard** and its presets after a custom mode or tolerance. Cycle 332 controls GROB tuning.
 
 **Table load class** applies once per program before the first rotary move. **Use machine setting** leaves the installed B-axis drive tuning in effect. For a known combined fixture and workpiece mass, choose **Up to 270 kg**, **Over 270 to 540 kg** or **Over 540 to 800 kg**. These write Cycle 331 with Q1591=1, 2 or 3. The post leaves the class set at program end. Confirm the active class when the setup changes.
 
@@ -68,12 +68,12 @@ Use these metric settings as the starting point for the G550. Fusion applies the
 | Index and cut | After the explicit tool-axis retract, `M47` retracts to the tunnel entrance and preserves the datum shift and tilted plane. `M11` releases the axes for positioning and `M10` clamps them for indexed cutting. The axes stay released along simultaneous toolpaths. |
 | Tool change | After the standard retract, the post issues `PLANE RESET STAY`, `M48` and the numbered or named `TOOL CALL` on successive blocks, including for the first load. `M48` is reserved for GROB tool-change preparation. After the call the post reissues `M126` and the work plane, and sets the operation’s Cycle 332 tuning mode before the approach. **Preload tool** defaults to on and emits `TOOL DEF` for the next tool unless it is marked for manual change. For a hand-loaded tool, create the tool-table entry without a magazine pocket so the GROB control runs its loading routine. |
 | External flood coolant | Select **Flood** in the operation. In **Post Process → External flood pressure**, choose **Use post setting**, **Low** (`M8`) or **High** (`M17`). The program default is Low. The selected pressure also applies to indexed gun drilling and determines whether high-pressure extraction or washdown starts. |
-| Through-tool coolant | Select **Through tool** in the operation. In the operation’s **Post Process** tab, **Through-tool pressure** defaults to **Tool table definition (P3)**. Select **Use post setting** to inherit the program setting, or **Value** to specify a pressure for the operation. For Value, enter **Operation through-tool pressure (bar)** under **Custom pressure** as a whole number from **4 to 38**. **Use post setting** follows the NC program's pressure override when enabled and otherwise uses P3. |
+| Through-tool coolant | Select **Through tool** in the operation. Under **Post Process → Coolant pressure**, **Through-tool pressure** defaults to **Tool table definition (P3)**. Select **Use post setting** to inherit the program setting. For an operation-specific pressure, select **Value** and enter **4 to 38** whole bar in **Operation through-tool pressure (bar)** directly below the dropdown. |
 | External and through-tool coolant together | Select **Flood and Through Tool** in Fusion. The post starts high-pressure external coolant (`M17`) and through-spindle coolant (`M7` at P3, or Cycle 330 with the selected pressure). `M9` switches off both outlets. The **External flood pressure** setting applies to Flood alone. |
-| Enclosure extraction and work-area washdown | Two independent post properties control extraction (`M41` on, `M40` off) and washdown (`M52` on, `M53` off). Each defaults to no automatic control. See the modes below. |
+| Enclosure extraction and work-area washdown | Two independent post properties control extraction (`M41` standard, `M42` at 100%, `M40` off) and washdown (`M52` on, `M53` off). Each defaults to no automatic control. See the modes below. |
 | Air | External air uses `M34` and through-tool air uses `M33` when the air option is fitted. Both use `M9` for off. |
 | Probing | `M22` and `M23` bracket probe operations. **Output spindle speed for probing** defaults to on and adds `S50` to the probe tool call. The post skips the spindle-start command for a probe. Turning the setting off omits `S50` and keeps the same `M22/M23` sequence. |
-| Program end | Coolant and spindle off, spindle retracted, A/B at zero and clamped. **Park Y at program end** optionally adds `L Y+555 R0 FMAX M91` in metric output before `M127` and `M30`. The default is off. Verify the entire machine-coordinate Y path for the installed setup before enabling it. |
+| Program end | Coolant and spindle off, spindle retracted, A/B at zero and clamped. **Park Y at program end** is on by default. It adds `L Y+555 R0 FMAX M91` in metric output before `M127` and `M30`. Verify clearance along the entire rapid move for the installed setup, or clear the checkbox to skip the Y move. |
 
 Startup explicitly cancels shortest-path mode (`M127`) and TCP, zeros the XYZ datum shift with Cycle 7 and issues `PLANE RESET STAY`. The first tool load precedes any commanded A/B index. GROB specifies that `M48` retracts to the tunnel entrance and clears the tilted-plane data and datum shift.
 
@@ -89,7 +89,7 @@ Mist and pallet-change requests stop posting. On this machine `M25` means travel
 
 For spot or center drilling the post uses Cycle 240. Depth mode (Q343=0) follows the programmed tip depth. An explicit Fusion diameter target uses diameter mode (Q343=1, Q344 negative) only when the conical tip geometry reproduces that diameter at the CAM depth. Verify that the tool table’s T-ANGLE matches the actual point angle before using diameter mode. Ordinary drilling and counterboring use Cycle 200.
 
-**Use Cycle 205 for deep drilling** selects universal pecking for full-retract deep drilling. It uses the CAM peck depth, reduction, minimum peck and retract feed. The default is off and uses Cycle 200. Chip breaking uses Cycle 203. Gun drilling uses the separate Cycle 241 logic described below.
+Fusion’s **Deep drilling – full retract** operation uses Cycle 205. It uses the CAM peck depth, reduction, minimum peck and retract feed. Chip breaking uses Cycle 203. Gun drilling uses the separate Cycle 241 logic described below.
 
 ## Workpiece probing and inspection
 
@@ -115,24 +115,32 @@ GROB Cycle 329 starts the conveyor when defined. Timed mode uses `Q1508` for run
 
 ## Extraction and work-area washdown
 
-Choose a mode separately under **Enclosure extraction (suction)** and **Work-area washdown**. A saved washdown setting of On selects **With any liquid coolant**.
+The post’s **Work-area washdown** setting supplies the default for every operation. In an operation, open **Post Process → Washdown → Work-area washdown**. **Use post setting** inherits that default. Any other choice applies only to that operation.
+
+Select **No washdown** to keep flushing off, even during through-tool drilling. **No automatic control** hands control to the operator. **With high-pressure coolant** and **With any liquid coolant** follow the conditions below. **While the operation is running** also flushes during dry cutting or probing and pauses for programmed stops. The next operation uses its own selection.
+
+**Enclosure extraction (suction)** has its own program setting. A saved washdown setting of On selects **With any liquid coolant**.
 
 | Mode | When the post switches the system on |
 | --- | --- |
 | No automatic control | The post leaves the system under operator control. |
-| High-pressure coolant | High-pressure external flood, through-spindle coolant at any configured pressure (P3 or 4–38 bar), or both outlets together. |
-| Any liquid coolant | Low-pressure flood and all high-pressure coolant modes. Air blast and dry cutting do not trigger this mode. |
+| With high-pressure coolant | High-pressure external flood, through-spindle coolant at any configured pressure (P3 or 4–38 bar), or both outlets together. |
+| With any liquid coolant | Low-pressure flood and all high-pressure coolant modes. Air blast and dry cutting do not trigger this mode. |
 | While the program is running | The system runs during wet and dry operations, including probing. The post switches it off for programmed stops and at program end. |
 
-**Use 100% extraction (M42)** changes the automatic extraction start command from `M41` to `M42`. Enable it only on a machine fitted with that option. `M40` stops either mode. Manual extraction leaves the choice to the operator.
+Leave **Use 100% extraction (M42)** unchecked (default) for standard enclosure extraction with `M41`. Select it to request 100% extraction with `M42` on a machine fitted with that option. `M40` stops either mode. Manual extraction leaves the choice to the operator.
 
 Extraction controls the enclosure extractor. In Fusion, keep selecting the operation's cutting coolant normally. A program-run setting applies to programmed execution. The control or PLC handles an operator feed hold or abort.
 
 ## Through-tool pressure
 
-With the pressure override enabled, GROB Cycle 330 sets `Q1540` to the selected pressure in bar and starts through-tool coolant with `Q1541=1`. Before switching coolant off, the post restores P3 with `Q1540=0 Q1541=0`, then issues `M9`. This reset matters because the GROB retains a pressure override across `M9`.
+In the NC program’s **Coolant pressure** group, **Through-tool pressure source** defaults to **Use tool-table definition (P3)**. Select **Use post setting** to use **Through-tool pressure (bar)** directly below it. The value defaults to **38 bar**.
 
-Gun drilling with coolant requires a fixed drilling orientation for each hole (3-axis or indexed 3+2). Fusion omits the pilot-depth event when it expands simultaneous toolpaths, so the post reports an error for that combination. With a through-tool pressure override, the post expands the indexed cycle into individual moves, starts Cycle 330 at pilot depth and switches coolant off before withdrawal. With the override off, standard through-tool Cycle 241 uses `Q429=7` and `Q430=9`.
+The operation has priority. **Tool table definition (P3)** always uses the active tool’s P3, and **Value** always uses the operation’s own pressure. Only an operation set to **Use post setting** inherits the program’s selection.
+
+When the operation uses a numeric pressure, GROB Cycle 330 sets `Q1540` to the selected pressure in bar and starts through-tool coolant with `Q1541=1`. Before switching coolant off, the post restores P3 with `Q1540=0 Q1541=0`, then issues `M9`. This reset matters because the GROB retains a pressure override across `M9`.
+
+Gun drilling with coolant requires a fixed drilling orientation for each hole (3-axis or indexed 3+2). Fusion omits the pilot-depth event when it expands simultaneous toolpaths, so the post reports an error for that combination. With a numeric through-tool pressure, the post expands the indexed cycle into individual moves, starts Cycle 330 at pilot depth and switches coolant off before withdrawal. With tool-table P3, standard through-tool Cycle 241 uses `Q429=7` and `Q430=9`.
 
 GROB lists a 5–40 bar high-pressure supply in the machine specification. The Cycle 330 programming range for this installation remains 4–38 bar in whole-bar increments. Commissioning uses 5 and 8 bar, within both ranges. GROB identifies `M57` as through-spindle coolant without pressure monitoring. Automatic coolant uses monitored `M7` or Cycle 330. Washdown is controlled separately with `M52/M53`.
 

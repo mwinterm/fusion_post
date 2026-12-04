@@ -45,29 +45,30 @@ highFeedrate = (unit == MM) ? 9999 : 999;
 
 // user-defined properties
 // Keep the old washdown true/false settings valid as enum IDs.
-var automaticAuxiliaryModes = [
+var coolantAuxiliaryModes = [
   {title:"No automatic control", id:"false"},
   {title:"With high-pressure coolant", id:"highPressure"},
-  {title:"With any liquid coolant", id:"true"},
-  {title:"While the program is running", id:"running"}
+  {title:"With any liquid coolant", id:"true"}
 ];
+var automaticAuxiliaryModes = coolantAuxiliaryModes.concat([{title:"While the program is running", id:"running"}]);
 var grobTuningModes = [
   {title:"Standard", id:"0"},
   {title:"Accurate (Genau)", id:"1"},
   {title:"Smooth (Sauber)", id:"2"},
   {title:"Roughing (Schruppen)", id:"3"}
 ];
+var grobTuningHelp = "Standard has the tightest linear contour tolerance. From tightest to loosest, the GROB presets are Standard (0 mm), Accurate (0.005 mm), Smooth (0.02 mm), and Roughing (0.1 mm). An operation can override the linear tolerance.";
 groupDefinitions = {
   indexing: {title:"Indexing", collapsed:false, order:1},
   conveyor: {title:"Chip conveyor", collapsed:false, order:2},
   coolantSelection: {title:"Coolant pressure", collapsed:false, order:3},
-  coolantValue: {title:"Custom pressure", collapsed:false, order:4},
-  tuning: {title:"Machining accuracy", collapsed:false, order:5}
+  tuning: {title:"Machining accuracy", collapsed:false, order:4},
+  washdown: {title:"Washdown", collapsed:false, order:5}
 };
 properties = {
   indexedAttitude: {
     title      : "Indexed attitude",
-    description: "Select the G550 table attitude for this fixed-axis operation. Conventional uses A at or above -90 degrees and overhead uses A at or below -90 degrees.",
+    description: "Automatic lets the post choose a reachable table position. For fixed-axis machining, Conventional selects A at or above -90 degrees and Overhead selects A at or below -90 degrees. Use Automatic for simultaneous or polar machining.",
     group      : "indexing",
     order      : 1,
     type       : "enum",
@@ -81,7 +82,7 @@ properties = {
   },
   chipConveyor: {
     title      : "Chip conveyor",
-    description: "Control the chip conveyor for this operation. Manual leaves control to the operator or Manual NC commands.",
+    description: "Manual leaves the conveyor under operator or Manual NC control. On runs continuously. Off stops the conveyor. Timed repeats the on and off times below for this operation.",
     group      : "conveyor",
     order      : 2,
     type       : "enum",
@@ -96,7 +97,7 @@ properties = {
   },
   chipConveyorOnTime: {
     title      : "Chip conveyor on time (s)",
-    description: "Running time for each interval in Timed mode.",
+    description: "In Timed mode, enter how long the conveyor runs before each pause. Use 5 to 1000 whole seconds. The default is 25 seconds.",
     group      : "conveyor",
     order      : 3,
     type       : "integer",
@@ -106,7 +107,7 @@ properties = {
   },
   chipConveyorOffTime: {
     title      : "Chip conveyor off time (s)",
-    description: "Pause between runs in Timed mode.",
+    description: "In Timed mode, enter how long the conveyor pauses before starting again. Use 5 to 1000 whole seconds. The default is 75 seconds.",
     group      : "conveyor",
     order      : 4,
     type       : "integer",
@@ -116,7 +117,7 @@ properties = {
   },
   operationFloodPressure: {
     title      : "External flood pressure",
-    description: "Select the external pressure for Flood on this operation. Flood and Through Tool uses high external pressure.",
+    description: "For Flood, Use post setting inherits the NC program's external pressure. Low selects M8 and High selects M17. Flood and Through Tool always uses high external pressure.",
     group      : "coolantSelection",
     order      : 5,
     type       : "enum",
@@ -130,7 +131,7 @@ properties = {
   },
   operationThroughToolPressure: {
     title      : "Through-tool pressure",
-    description: "Select the pressure source when this operation uses through-tool coolant.",
+    description: "With through-tool coolant, Tool table definition (P3) uses the active tool's pressure on the G550. Use post setting follows the NC program's pressure source. Choose Value to enter a pressure for this operation below.",
     group      : "coolantSelection",
     order      : 6,
     type       : "enum",
@@ -144,8 +145,8 @@ properties = {
   },
   operationThroughToolBar: {
     title      : "Operation through-tool pressure (bar)",
-    description: "Pressure in whole bar when Through-tool pressure is set to Value.",
-    group      : "coolantValue",
+    description: "When Through-tool pressure is set to Value, enter 4 to 38 bar in whole numbers. This overrides the NC program for this operation. P3 and Use post setting ignore this field.",
+    group      : "coolantSelection",
     order      : 7,
     type       : "integer",
     range      : [4, 38],
@@ -154,7 +155,7 @@ properties = {
   },
   operationTuningMode: {
     title      : "GROB tuning mode",
-    description: "Select the Cycle 332 mode for this operation or inherit the program setting.",
+    description: "Use post setting follows the NC program's Cycle 332 mode. Select a named mode to override it for this operation. Leave both tolerances at 0 to use the presets. " + grobTuningHelp,
     group      : "tuning",
     order      : 8,
     type       : "enum",
@@ -163,11 +164,11 @@ properties = {
     scope      : "operation"
   },
   linearTuningTolerance: {
-    title: "Linear tolerance (mm)", description: "Cycle 332 Q396 in millimeters. Zero uses the selected mode preset.",
+    title: "Linear tolerance (mm, 0 = preset)", description: "Leave at 0 to use the selected tuning mode's linear preset. A positive value sets the allowed contour deviation in millimeters for this operation (Cycle 332 Q396). It also applies when the tuning mode is Use post setting.",
     group: "tuning", order: 9, type: "number", value: 0, scope: "operation"
   },
   rotaryTuningTolerance: {
-    title: "Rotary tolerance (deg)", description: "Cycle 332 Q397 in degrees for TCPM. Zero uses the selected mode preset.",
+    title: "Rotary tolerance (deg, 0 = preset)", description: "Leave at 0 to use the machine's rotary preset. A positive value sets the allowed A/B angle deviation in degrees during TCPM motion (Cycle 332 Q397). The indexed table angle is set separately.",
     group: "tuning", order: 10, type: "number", value: 0, scope: "operation"
   },
   tableLoadClass: {
@@ -178,15 +179,12 @@ properties = {
     ], value: "0", scope: "post"
   },
   parkYAtEnd: {
-    title: "Park Y at program end", description: "After retracting and clamping at neutral, park at machine Y +555 mm with M91.",
-    group: "preferences", type: "boolean", value: false, scope: "post"
-  },
-  useCycle205: {
-    title: "Use Cycle 205 for deep drilling", description: "Use native universal pecking for full-retract deep drilling. Off selects Cycle 200.",
-    group: "preferences", type: "boolean", value: false, scope: "post"
+    title: "Park Y at program end", description: "After spindle retract and A/B clamping at zero, move Y at rapid to machine coordinate +555 mm (M91). Clear to skip the Y move.",
+    group: "preferences", type: "boolean", value: true, scope: "post"
   },
   fullExtraction: {
-    title: "Use 100% extraction (M42)", description: "Use M42 instead of M41 when automatic extraction starts. Requires the fitted option.",
+    title: "Use 100% extraction (M42)",
+    description: "Leave unchecked for standard enclosure extraction (M41, default). Check to request 100% extraction (M42) on machines fitted with that option. Applies only when automatic extraction is enabled.",
     group: "preferences", type: "boolean", value: false, scope: "post"
   },
   writeVersion: {
@@ -215,7 +213,7 @@ properties = {
   },
   optionalStop: {
     title      : "Optional stop",
-    description: "Outputs optional stop code during when necessary in the code.",
+    description: "Insert M1 before each tool change after the first tool load. If Optional Stop is enabled on the TNC, the program pauses at M1 until you press Cycle Start. Otherwise it continues automatically.",
     group      : "preferences",
     type       : "boolean",
     value      : true,
@@ -234,25 +232,32 @@ properties = {
     scope: "post"
   },
   useThroughToolPressure: {
-    title      : "Override through-tool pressure",
-    description: "Use GROB Cycle 330 to set through-spindle coolant pressure. When off, M7 uses the tool-table P3 value.",
-    group      : "preferences",
-    type       : "boolean",
-    value      : false,
+    title      : "Through-tool pressure source",
+    description: "For operations set to Use post setting, choose the active tool's P3 pressure or the Through-tool pressure (bar) value below.",
+    group      : "coolantSelection",
+    order      : 1,
+    type       : "enum",
+    // These IDs preserve the values saved for the former checkbox.
+    values     : [
+      {title:"Use tool-table definition (P3)", id:"false"},
+      {title:"Use post setting", id:"true"}
+    ],
+    value      : "false",
     scope      : "post"
   },
   throughToolPressure: {
     title      : "Through-tool pressure (bar)",
-    description: "Pressure for the 4-38 bar pump when the through-tool override is enabled.",
-    group      : "preferences",
+    description: "Program pressure in whole bar. Applies when both the program and the operation select Use post setting.",
+    group      : "coolantSelection",
+    order      : 2,
     type       : "integer",
     range      : [4, 38],
-    value      : 4,
+    value      : 38,
     scope      : "post"
   },
   extractionMode: {
     title      : "Enclosure extraction (suction)",
-    description: "Control extraction with M41/M40. High pressure includes through-tool coolant and high-pressure external flood.",
+    description: "Select when automatic extraction starts and stops. High pressure includes through-tool coolant and high-pressure external flood.",
     group      : "preferences",
     type       : "enum",
     values     : automaticAuxiliaryModes,
@@ -261,12 +266,27 @@ properties = {
   },
   useWorkAreaFlushing: {
     title      : "Work-area washdown",
-    description: "Control work-area flushing with M52/M53. High pressure includes through-tool coolant and high-pressure external flood.",
+    description: "Default washdown mode for every operation set to Use post setting. M52 starts flushing and M53 stops it. High pressure includes through-tool coolant and high-pressure external flood.",
     group      : "preferences",
     type       : "enum",
     values     : automaticAuxiliaryModes,
     value      : "false",
     scope      : "post"
+  },
+  operationWashdown: {
+    title      : "Work-area washdown",
+    description: "Use post setting inherits the NC program's washdown mode. No washdown keeps flushing off. No automatic control leaves it to the operator. High pressure follows through-tool coolant or high external flood. Any liquid coolant also includes low flood. While the operation is running also flushes during dry cutting and probing.",
+    group      : "washdown",
+    order      : 11,
+    type       : "enum",
+    values     : [
+      {title:"Use post setting", id:"default"},
+      {title:"No washdown", id:"off"}
+    ].concat(coolantAuxiliaryModes, [
+      {title:"While the operation is running", id:"running"}
+    ]),
+    value      : "default",
+    scope      : "operation"
   },
   structureComments: {
     title      : "Structure comments",
@@ -286,7 +306,7 @@ properties = {
   },
   tuningMode: {
     title      : "GROB tuning mode",
-    description: "Default Cycle 332 machining mode. The control uses its preset linear and rotary tolerances.",
+    description: "Select the default Cycle 332 mode for this program. " + grobTuningHelp,
     group      : "preferences",
     type       : "enum",
     values     : grobTuningModes,
@@ -518,16 +538,20 @@ function writeSetupSummary() {
     writeComment(line);
   }
   writeComment("Flood only: " + (externalFloodCoolant.on == 17 ? "high (M17)" : "low (M8)") +
-    " / Through-tool: " + (getProperty("useThroughToolPressure") ? getProperty("throughToolPressure") + " bar override" : "tool-table P3"));
+    " / Through-tool: " + (activeThroughToolBar ? activeThroughToolBar + " bar override" : "tool-table P3"));
   if (sectionPressures.some(function(p) { return p.flood != externalFloodCoolant.on || p.bar != activeThroughToolBar; })) {
     writeComment("Individual operations override the pressure defaults above.");
   }
   var modes = {"false":"manual", highPressure:"high pressure", "true":"any liquid coolant", running:"program running"};
   writeComment("Extraction: " + modes[getProperty("extractionMode")] + " / Washdown: " + modes[getProperty("useWorkAreaFlushing")]);
+  if (hasWashdownOverrides) {
+    writeComment("Individual operations override the washdown setting above.");
+  }
 }
 
 function onOpen() {
   initializeCoolantPressures();
+  initializeWashdownModes();
   // define and enable machine configuration
   receivedMachineConfiguration = machineConfiguration.isReceived();
   if (typeof defineMachine == "function") {
@@ -600,6 +624,14 @@ function onSection() {
   var newWorkOffset = isNewWorkOffset() || forceSectionRestart;
   var newWorkPlane = isNewWorkPlane() || forceSectionRestart || (typeof defineWorkPlane == "function" &&
     Vector.diff(defineWorkPlane(getPreviousSection(), false), defineWorkPlane(currentSection, false)).length > 1e-4);
+
+  activeWashdownMode = washdownModes[currentSection.getId()];
+  if (hasWashdownOverrides && !forceSectionRestart) {
+    var pressure = sectionPressures[currentSection.getId()];
+    var changingFlood = currentCoolantMode == COOLANT_FLOOD && externalFloodCoolant.on != pressure.flood;
+    var entryCoolant = insertToolCall || changingFlood || isGunDrillingSection(currentSection) ? COOLANT_OFF : currentCoolantMode;
+    setWashdown(entryCoolant, true);
+  }
 
   if (insertToolCall || newWorkOffset || newWorkPlane || state.tcpIsActive) {
     if (forceSectionRestart) {
@@ -847,6 +879,11 @@ function onSectionEnd() {
   if (!isLastSection() && getNextSection().getTool().coolant != tool.coolant) {
     setCoolant(COOLANT_OFF);
   }
+  // End a managed run before manual control or on the same side of a block-skip boundary.
+  if (hasWashdownOverrides && (isLastSection() ? optionalSection :
+      getNextSection().isOptional() != optionalSection || washdownModes[getNextSection().getId()] == "false")) {
+    setWashdown(COOLANT_OFF, false);
+  }
   writeProbeLog(); // probe log
   if (isInspectionOperation()) {
     inspection.lastFinishedSection = getCurrentSectionId();
@@ -865,6 +902,9 @@ function onClose() {
     writeTuningMode("0"); // restore Standard even if the last operation was skipped
   }
   if (lastOptional) {
+    if (hasWashdownOverrides) {
+      activeWashdownMode = "false"; // the optional washdown run was closed inside its own section
+    }
     writeBlock(mFormat.format(9)); // optional sections may have been skipped
     setMachiningAuxiliaries(COOLANT_OFF, true, true);
   } else {
@@ -1878,8 +1918,10 @@ function isValidCoolantPressure(bar) {
 
 function initializeCoolantPressures() {
   var floodDefault = getProperty("externalFloodPressure") == "high" ? 17 : 8;
-  var barDefault = getProperty("useThroughToolPressure") ? getProperty("throughToolPressure") : 0;
-  validate(!getProperty("useThroughToolPressure") || isValidCoolantPressure(barDefault), localize("Through-tool pressure must be a whole number from 4 to 38 bar."));
+  var postSource = String(getProperty("useThroughToolPressure"));
+  validate(postSource == "false" || postSource == "true", subst(localize("Unknown post through-tool pressure source '%1'."), postSource));
+  var barDefault = postSource == "true" ? getProperty("throughToolPressure") : 0;
+  validate(postSource == "false" || isValidCoolantPressure(barDefault), localize("Through-tool pressure must be a whole number from 4 to 38 bar."));
   applyCoolantPressure({flood:floodDefault, bar:barDefault});
   // Read each section before an active operation can supply its own fallback values.
   for (var i = 0; i < getNumberOfSections(); ++i) {
@@ -1915,10 +1957,27 @@ function applyCoolantPressure(pressure) {
   floodThroughToolCoolant.off = throughToolCoolant.off;
 }
 
-var machiningAuxiliaries = [
-  {property:"extractionMode", on:41, off:40},
-  {property:"useWorkAreaFlushing", on:52, off:53}
-];
+var washdownModes = [];
+var activeWashdownMode;
+var hasWashdownOverrides = false;
+
+function initializeWashdownModes() {
+  var programMode = String(getProperty("useWorkAreaFlushing"));
+  for (var i = 0; i < getNumberOfSections(); ++i) {
+    var section = getSection(i);
+    var mode = String(section.getProperty("operationWashdown", "default"));
+    validate(properties.operationWashdown.values.some(function(option) { return option.id == mode; }),
+      subst(localize("Unknown work-area washdown mode '%1'."), mode));
+    washdownModes[section.getId()] = mode == "default" ? programMode : mode;
+    hasWashdownOverrides = hasWashdownOverrides || washdownModes[section.getId()] != programMode;
+  }
+  // A skipped first operation must not start its washdown in the mandatory program header.
+  activeWashdownMode = programMode;
+  if (getNumberOfSections()) {
+    var first = getSection(0);
+    activeWashdownMode = hasWashdownOverrides && first.isOptional() ? "false" : washdownModes[first.getId()];
+  }
+}
 
 function auxiliaryFollowsCoolant(mode, coolant) {
   if (mode != "true" && mode != "highPressure") {
@@ -1932,30 +1991,36 @@ function coolantNeedsAuxiliaries(coolant) {
   if (tool.type == TOOL_PROBE || !getProperty("useCoolant", true)) {
     return false;
   }
-  return machiningAuxiliaries.some(function(auxiliary) {
-    return auxiliaryFollowsCoolant(String(getProperty(auxiliary.property)), coolant);
-  });
+  return auxiliaryFollowsCoolant(String(getProperty("extractionMode")), coolant) || auxiliaryFollowsCoolant(activeWashdownMode, coolant);
+}
+
+function setMachiningAuxiliary(property, mode, onCode, offCode, coolant, running, force) {
+  if (mode == "false") {
+    state[property] = undefined; // the operator can change the output in manual mode
+    return;
+  }
+  var active = running && (mode == "running" || auxiliaryFollowsCoolant(mode, coolant));
+  if (force || state[property] !== active) {
+    writeBlock(mFormat.format(active ? onCode : offCode));
+    state[property] = active;
+  }
+}
+
+function setWashdown(coolant, running, force) {
+  setMachiningAuxiliary("useWorkAreaFlushing", activeWashdownMode, 52, 53, coolant, running, force);
 }
 
 function setMachiningAuxiliaries(coolant, running, force) {
-  for (var i = 0; i < machiningAuxiliaries.length; ++i) {
-    var auxiliary = machiningAuxiliaries[i];
-    var mode = String(getProperty(auxiliary.property));
-    if (mode == "false") {
-      continue;
-    }
-    var active = running && (mode == "running" || auxiliaryFollowsCoolant(mode, coolant));
-    if (force || state[auxiliary.property] !== active) {
-      var onCode = auxiliary.property == "extractionMode" && getProperty("fullExtraction") ? 42 : auxiliary.on;
-      writeBlock(mFormat.format(active ? onCode : auxiliary.off));
-      state[auxiliary.property] = active;
-    }
-  }
+  setMachiningAuxiliary("extractionMode", String(getProperty("extractionMode")), getProperty("fullExtraction") ? 42 : 41, 40, coolant, running, force);
+  setWashdown(coolant, running, force);
 }
 
 // Error handlers may be entered from any section, regardless of the final posted state.
 function writeAuxiliariesOff() {
   setMachiningAuxiliaries(COOLANT_OFF, false, true);
+  if (activeWashdownMode == "false" && washdownModes.some(function(mode) { return mode != "false"; })) {
+    writeBlock(mFormat.format(53)); // the jump may originate in an earlier managed operation
+  }
   if (programRunsConveyor) {
     writeBlock(mFormat.format(50));
   }
@@ -2364,6 +2429,7 @@ function defineNewSubprogram(section, subprogramId, subprogramType, initialPosit
     id             : subprogramId,
     attitude       : section.getProperty("indexedAttitude", "automatic"),
     pressure       : sectionPressures[section.getId()],
+    washdown       : washdownModes[section.getId()],
     subProgram     : subprogram,
     isValid        : isValid,
     initialPosition: initialPosition,
@@ -2375,6 +2441,7 @@ function defineNewSubprogram(section, subprogramId, subprogramType, initialPosit
 function matchesSubprogramSettings(definition) {
   var pressure = sectionPressures[currentSection.getId()];
   return definition.attitude == currentSection.getProperty("indexedAttitude", "automatic") &&
+    definition.washdown == washdownModes[currentSection.getId()] &&
     definition.pressure.flood == pressure.flood && definition.pressure.bar == pressure.bar;
 }
 
@@ -3164,19 +3231,15 @@ function writeDrillCycle(cycle, x, y, z) {
       break;
     case "deep-drilling":
       Q202 = formatQword("Q202", xyzFormat.format(cycle.incrementalDepth), "INFEED DEPTH");
-      if (getProperty("useCycle205")) {
-        var Q258 = formatQword("Q258", xyzFormat.format(toPreciseUnit(0.5, MM)), "UPPER ADV. STOP DIST.");
-        var Q259 = formatQword("Q259", xyzFormat.format(toPreciseUnit(1, MM)), "LOWER ADV. STOP DIST.");
-        var Q257 = formatQword("Q257", 0, "FULL RETRACT PECKS");
-        var Q256 = formatQword("Q256", xyzFormat.format(toPreciseUnit(0.2, MM)), "DIST. FOR CHIP BRKNG");
-        var Q379 = formatQword("Q379", 0, "STARTING POINT");
-        var Q253 = formatQword("Q253", feedFormat.format(cycle.feedrate), "F PRE-POSITIONING");
-        Q208 = formatQword("Q208", cycle.retractFeedrate > 0 ? feedFormat.format(cycle.retractFeedrate) : "MAX", "RETRACT FEED RATE");
-        writeBlock(["CYCL DEF 205 " + localize("UNIVERSAL PECKING"), Q200, Q201, Q206, Q202, Q203, Q204, Q212, Q205,
-          Q258, Q259, Q257, Q256, Q211, Q379, Q253, Q208, formatQword("Q395", 0, "TOOL TIP DEPTH")].join(EOL_));
-      } else {
-        writeBlock(["CYCL DEF 200 " + localize("DRILLING"), Q200, Q201, Q206, Q202, Q210, Q203, Q204, Q211].join(EOL_));
-      }
+      var Q258 = formatQword("Q258", xyzFormat.format(toPreciseUnit(0.5, MM)), "UPPER ADV. STOP DIST.");
+      var Q259 = formatQword("Q259", xyzFormat.format(toPreciseUnit(1, MM)), "LOWER ADV. STOP DIST.");
+      var Q257 = formatQword("Q257", 0, "FULL RETRACT PECKS");
+      var Q256 = formatQword("Q256", xyzFormat.format(toPreciseUnit(0.2, MM)), "DIST. FOR CHIP BRKNG");
+      var Q379 = formatQword("Q379", 0, "STARTING POINT");
+      var Q253 = formatQword("Q253", feedFormat.format(cycle.feedrate), "F PRE-POSITIONING");
+      Q208 = formatQword("Q208", cycle.retractFeedrate > 0 ? feedFormat.format(cycle.retractFeedrate) : "MAX", "RETRACT FEED RATE");
+      writeBlock(["CYCL DEF 205 " + localize("UNIVERSAL PECKING"), Q200, Q201, Q206, Q202, Q203, Q204, Q212, Q205,
+        Q258, Q259, Q257, Q256, Q211, Q379, Q253, Q208, formatQword("Q395", 0, "TOOL TIP DEPTH")].join(EOL_));
       break;
     case "gun-drilling":
       var coolantCode = getGunDrillCoolant(tool.coolant);
