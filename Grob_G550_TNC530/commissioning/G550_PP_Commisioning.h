@@ -43,7 +43,7 @@
 40 ; 03 Load T100 and preselect T101
 41 ; ATC runs. Expect T100 in spindle and T101 preselected.
 42 M0 ; NEXT 03 Load T100 and preselect T101
-43 PLANE RESET STAY
+43 ; First tool load goes directly to M48.
 44 M48
 45 TOOL CALL 100 Z S200
 46 M126
@@ -199,13 +199,13 @@
 181 CYCL DEF 9.1 DWELL 5
 182 M9
 183 ; 20 Load T101 and approach air zero
-184 ; ATC and neutral index. Move XY at retract then to Z+10.
+184 ; M47 presents T100 at M1. M48, load T101 and index.
 185 M0 ; NEXT 20 Load T101 and approach air zero
 186 M5
 187 M9
 188 FUNCTION RESET TCPM
-189 L M140 MB MAX F300
-190 PLANE RESET STAY
+189 M47
+190 M1
 191 M48
 192 TOOL CALL 101 Z S200
 193 M126
@@ -594,13 +594,13 @@
 406 M5
 407 M9
 408 ; 40 Change to T100 at same attitude
-409 ; Retract, M48, load T100. Re-establish A-10 B+15.
+409 ; Inspect T101 at M1. M48, load T100, restore A-10 B+15.
 410 M0 ; NEXT 40 Change to T100 at same attitude
 411 M5
 412 M9
 413 FUNCTION RESET TCPM
-414 L M140 MB MAX F300
-415 PLANE RESET STAY
+414 M47
+415 M1
 416 M48
 417 TOOL CALL 100 Z S200
 418 M126
@@ -737,13 +737,13 @@
 532 M10
 533 FN 10: IF QL2 NE +1 GOTO LBL 72
 534 ; 49 Load calibrated probe T102
-535 ; ATC only. No spindle start or probe search.
+535 ; Inspect T100 at M1, then load T102. Spindle stays off.
 536 M0 ; NEXT 49 Load calibrated probe T102
 537 M5
 538 M9
 539 FUNCTION RESET TCPM
-540 L M140 MB MAX F300
-541 PLANE RESET STAY
+540 M47
+541 M1
 542 M48
 543 TOOL CALL 102 Z S50
 544 M126

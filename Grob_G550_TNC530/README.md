@@ -66,11 +66,11 @@ Use these metric settings as the starting point for the G550. Fusion applies the
 | --- | --- |
 | Retract and reset the working plane | `TOOL CALL Z` establishes the spindle axis at startup. The post uses `L M140 MB MAX` for spindle-axis retracts and `PLANE RESET STAY` to cancel the working plane without indexing A/B. Same-tool indexing and program-end parking use these standard commands. |
 | Index and cut | After the explicit tool-axis retract, `M47` retracts to the tunnel entrance and preserves the datum shift and tilted plane. `M11` releases the axes for positioning and `M10` clamps them for indexed cutting. The axes stay released along simultaneous toolpaths. |
-| Tool change | After the standard retract, the post issues `PLANE RESET STAY`, `M48` and the numbered or named `TOOL CALL` on successive blocks, including for the first load. `M48` is reserved for GROB tool-change preparation. After the call the post reissues `M126` and the work plane, and sets the operation’s Cycle 332 tuning mode before the approach. **Preload tool** defaults to on and emits `TOOL DEF` for the next tool unless it is marked for manual change. For a hand-loaded tool, create the tool-table entry without a magazine pocket so the GROB control runs its loading routine. |
+| Tool change | For the first load or with **Optional stop** cleared, the post issues `M48` immediately before the numbered or named `TOOL CALL`. For later changes with **Optional stop** selected, spindle and cutting coolant stop, then `M47` presents the outgoing tool tip at the tunnel entrance with the working plane retained. `M1` pauses there if enabled on the control. `M48` then clears the tilted plane and datum shift before `TOOL CALL`. The post uses `M140 MB MAX` with the incoming tool for indexing clearance. After the call the post reissues `M126` and the work plane, and sets the operation’s Cycle 332 tuning mode before the approach. **Preload tool** defaults to on and emits `TOOL DEF` for the next tool unless it is marked for manual change. For a hand-loaded tool, create the tool-table entry without a magazine pocket so the GROB control runs its loading routine. |
 | External flood coolant | Select **Flood** in the operation. In **Post Process → External flood pressure**, choose **Use post setting**, **Low** (`M8`) or **High** (`M17`). The program default is Low. The selected pressure also applies to indexed gun drilling and determines whether high-pressure extraction or washdown starts. |
 | Through-tool coolant | Select **Through tool** in the operation. Under **Post Process → Coolant pressure**, **Through-tool pressure** defaults to **Tool table definition (P3)**. Select **Use post setting** to inherit the program setting. For an operation-specific pressure, select **Value** and enter **4 to 38** whole bar in **Operation through-tool pressure (bar)** directly below the dropdown. |
 | External and through-tool coolant together | Select **Flood and Through Tool** in Fusion. The post starts high-pressure external coolant (`M17`) and through-spindle coolant (`M7` at P3, or Cycle 330 with the selected pressure). `M9` switches off both outlets. The **External flood pressure** setting applies to Flood alone. |
-| Enclosure extraction and work-area washdown | Two independent post properties control extraction (`M41` standard, `M42` at 100%, `M40` off) and washdown (`M52` on, `M53` off). Each defaults to no automatic control. See the modes below. |
+| Enclosure extraction and work-area washdown | Extraction uses `M40` for off, `M41` for 30% and `M42` for 100%. The post sets the default level and timing. Each operation can override the level. Washdown has its own operation and program settings (`M52` on, `M53` off). |
 | Air | External air uses `M34` and through-tool air uses `M33` when the air option is fitted. Both use `M9` for off. |
 | Probing | `M22` and `M23` bracket probe operations. **Output spindle speed for probing** defaults to on and adds `S50` to the probe tool call. The post skips the spindle-start command for a probe. Turning the setting off omits `S50` and keeps the same `M22/M23` sequence. |
 | Program end | Coolant and spindle off, spindle retracted, A/B at zero and clamped. **Park Y at program end** is on by default. It adds `L Y+555 R0 FMAX M91` in metric output before `M127` and `M30`. Verify clearance along the entire rapid move for the installed setup, or clear the checkbox to skip the Y move. |
@@ -115,20 +115,22 @@ GROB Cycle 329 starts the conveyor when defined. Timed mode uses `Q1508` for run
 
 ## Extraction and work-area washdown
 
+Under **Enclosure extraction**, set **Extraction level** to **No extraction** (default), **30% extraction (M41)** or **100% extraction (M42)**. **No extraction** switches the extractor off with `M40`. **Extraction timing** determines when either active level runs and defaults to **With any liquid coolant**.
+
+In the operation’s **Post Process → Enclosure extraction → Extraction level**, **Use post settings** inherits the program level. Any explicit level takes priority for that operation. For example, set the program to **No extraction**, choose **100% extraction (M42)** for a through-tool drilling operation and leave the following operation at **Use post settings**. With the default timing, extraction starts when the drill’s coolant starts and switches off when coolant stops or the next operation begins.
+
 The post’s **Work-area washdown** setting supplies the default for every operation. In an operation, open **Post Process → Washdown → Work-area washdown**. **Use post setting** inherits that default. Any other choice applies only to that operation.
 
 Select **No washdown** to keep flushing off, even during through-tool drilling. **No automatic control** hands control to the operator. **With high-pressure coolant** and **With any liquid coolant** follow the conditions below. **While the operation is running** also flushes during dry cutting or probing and pauses for programmed stops. The next operation uses its own selection.
 
-**Enclosure extraction (suction)** has its own program setting. A saved washdown setting of On selects **With any liquid coolant**.
+A saved washdown setting of On selects **With any liquid coolant**.
 
 | Mode | When the post switches the system on |
 | --- | --- |
-| No automatic control | The post leaves the system under operator control. |
+| No automatic control (washdown only) | The operator controls washdown. |
 | With high-pressure coolant | High-pressure external flood, through-spindle coolant at any configured pressure (P3 or 4–38 bar), or both outlets together. |
 | With any liquid coolant | Low-pressure flood and all high-pressure coolant modes. Air blast and dry cutting do not trigger this mode. |
 | While the program is running | The system runs during wet and dry operations, including probing. The post switches it off for programmed stops and at program end. |
-
-Leave **Use 100% extraction (M42)** unchecked (default) for standard enclosure extraction with `M41`. Select it to request 100% extraction with `M42` on a machine fitted with that option. `M40` stops either mode. Manual extraction leaves the choice to the operator.
 
 Extraction controls the enclosure extractor. In Fusion, keep selecting the operation's cutting coolant normally. A program-run setting applies to programmed execution. The control or PLC handles an operator feed hold or abort.
 

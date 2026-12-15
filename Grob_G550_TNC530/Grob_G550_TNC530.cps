@@ -51,6 +51,11 @@ var coolantAuxiliaryModes = [
   {title:"With any liquid coolant", id:"true"}
 ];
 var automaticAuxiliaryModes = coolantAuxiliaryModes.concat([{title:"While the program is running", id:"running"}]);
+var extractionLevels = [
+  {title:"No extraction", id:"off"},
+  {title:"30% extraction (M41)", id:"30"},
+  {title:"100% extraction (M42)", id:"100"}
+];
 var grobTuningModes = [
   {title:"Standard", id:"0"},
   {title:"Accurate (Genau)", id:"1"},
@@ -63,7 +68,8 @@ groupDefinitions = {
   conveyor: {title:"Chip conveyor", collapsed:false, order:2},
   coolantSelection: {title:"Coolant pressure", collapsed:false, order:3},
   tuning: {title:"Machining accuracy", collapsed:false, order:4},
-  washdown: {title:"Washdown", collapsed:false, order:5}
+  washdown: {title:"Washdown", collapsed:false, order:5},
+  extraction: {title:"Enclosure extraction", collapsed:false, order:6}
 };
 properties = {
   indexedAttitude: {
@@ -183,9 +189,10 @@ properties = {
     group: "preferences", type: "boolean", value: true, scope: "post"
   },
   fullExtraction: {
+    // Keep the old checkbox readable for NC programs saved before Extraction level.
     title: "Use 100% extraction (M42)",
-    description: "Leave unchecked for standard enclosure extraction (M41, default). Check to request 100% extraction (M42) on machines fitted with that option. Applies only when automatic extraction is enabled.",
-    group: "preferences", type: "boolean", value: false, scope: "post"
+    description: "Saved extraction level from the previous post.",
+    group: "preferences", type: "boolean", value: false, scope: "post", visible: false
   },
   writeVersion: {
     title      : "Write version",
@@ -213,7 +220,7 @@ properties = {
   },
   optionalStop: {
     title      : "Optional stop",
-    description: "Insert M1 before each tool change after the first tool load. If Optional Stop is enabled on the TNC, the program pauses at M1 until you press Cycle Start. Otherwise it continues automatically.",
+    description: "After the first load, M47 brings the outgoing tool tip to the tunnel entrance for inspection. With Optional Stop enabled on the TNC, M1 waits for Cycle Start. The post then issues M48 and TOOL CALL. Clear this setting to go directly to M48.",
     group      : "preferences",
     type       : "boolean",
     value      : true,
@@ -256,13 +263,20 @@ properties = {
     scope      : "post"
   },
   extractionMode: {
-    title      : "Enclosure extraction (suction)",
-    description: "Select when automatic extraction starts and stops. High pressure includes through-tool coolant and high-pressure external flood.",
-    group      : "preferences",
-    type       : "enum",
-    values     : automaticAuxiliaryModes,
-    value      : "false",
-    scope      : "post"
+    title: "Extraction level",
+    description: "Set the enclosure extraction level for operations that use the post setting. No extraction switches the extractor off (M40). The 30% and 100% levels follow Extraction timing below. Each operation can choose its own level.",
+    group: "extraction", order: 1, type: "enum", values: extractionLevels, value: "off", scope: "post"
+  },
+  extractionTiming: {
+    title: "Extraction timing",
+    description: "High-pressure coolant includes high external flood and all through-tool coolant. Any liquid coolant also includes low flood. While the program is running includes dry cutting and probing. Programmed stops pause extraction.",
+    group: "extraction", order: 2, type: "enum", values: automaticAuxiliaryModes.slice(1), value: "true", scope: "post"
+  },
+  operationExtraction: {
+    title: "Extraction level",
+    description: "Use post settings inherits the program level. No extraction switches the extractor off for this operation. Select 30% or 100% to override the program level, even when the program selects No extraction. The program's Extraction timing applies to both levels.",
+    group: "extraction", order: 12, type: "enum",
+    values: [{title:"Use post settings", id:"default"}].concat(extractionLevels), value: "default", scope: "operation"
   },
   useWorkAreaFlushing: {
     title      : "Work-area washdown",
@@ -543,7 +557,11 @@ function writeSetupSummary() {
     writeComment("Individual operations override the pressure defaults above.");
   }
   var modes = {"false":"manual", highPressure:"high pressure", "true":"any liquid coolant", running:"program running"};
-  writeComment("Extraction: " + modes[getProperty("extractionMode")] + " / Washdown: " + modes[getProperty("useWorkAreaFlushing")]);
+  writeComment("Extraction default: " + {40:"off", 41:"30% (M41)", 42:"100% (M42)"}[programExtractionCode] + " / Timing: " + modes[extractionTiming]);
+  if (sectionExtractionCodes.some(function(code) { return code != programExtractionCode; })) {
+    writeComment("Individual operations override the extraction level above.");
+  }
+  writeComment("Washdown: " + modes[getProperty("useWorkAreaFlushing")]);
   if (hasWashdownOverrides) {
     writeComment("Individual operations override the washdown setting above.");
   }
@@ -552,6 +570,7 @@ function writeSetupSummary() {
 function onOpen() {
   initializeCoolantPressures();
   initializeWashdownModes();
+  initializeExtraction();
   // define and enable machine configuration
   receivedMachineConfiguration = machineConfiguration.isReceived();
   if (typeof defineMachine == "function") {
@@ -626,11 +645,19 @@ function onSection() {
     Vector.diff(defineWorkPlane(getPreviousSection(), false), defineWorkPlane(currentSection, false)).length > 1e-4);
 
   activeWashdownMode = washdownModes[currentSection.getId()];
-  if (hasWashdownOverrides && !forceSectionRestart) {
+  var nextExtractionCode = sectionExtractionCodes[currentSection.getId()];
+  var extractionChanged = activeExtractionCode != nextExtractionCode;
+  activeExtractionCode = nextExtractionCode;
+  if ((hasWashdownOverrides || extractionChanged) && !forceSectionRestart) {
     var pressure = sectionPressures[currentSection.getId()];
     var changingFlood = currentCoolantMode == COOLANT_FLOOD && externalFloodCoolant.on != pressure.flood;
     var entryCoolant = insertToolCall || changingFlood || isGunDrillingSection(currentSection) ? COOLANT_OFF : currentCoolantMode;
-    setWashdown(entryCoolant, true);
+    if (extractionChanged) {
+      setExtraction(entryCoolant, true);
+    }
+    if (hasWashdownOverrides) {
+      setWashdown(entryCoolant, true);
+    }
   }
 
   if (insertToolCall || newWorkOffset || newWorkPlane || state.tcpIsActive) {
@@ -647,10 +674,11 @@ function onSection() {
       if (forceSectionRestart) {
         setMachiningAuxiliaries(COOLANT_OFF, true, true); // resynchronize after skipped optional sections
       }
-    }
-    writeRetract(Z); // retract to safe plane
-    if (!isFirstSection() && (newWorkPlane || insertToolCall)) {
-      cancelWorkPlane(forceSectionRestart);
+    } else {
+      writeRetract(Z);
+      if (!isFirstSection() && newWorkPlane) {
+        cancelWorkPlane(false);
+      }
     }
   }
 
@@ -665,7 +693,7 @@ function onSection() {
     if (!isFirstSection()) {
       onCommand(COMMAND_STOP_SPINDLE);
     }
-    writeToolCall(tool, insertToolCall);
+    writeToolCall(tool);
     if (tool.type != TOOL_PROBE) {
       onCommand(tool.clockwise ? COMMAND_SPINDLE_CLOCKWISE : COMMAND_SPINDLE_COUNTERCLOCKWISE);
     }
@@ -902,6 +930,7 @@ function onClose() {
     writeTuningMode("0"); // restore Standard even if the last operation was skipped
   }
   if (lastOptional) {
+    activeExtractionCode = 40; // establish off on both block-skip paths
     if (hasWashdownOverrides) {
       activeWashdownMode = "false"; // the optional washdown run was closed inside its own section
     }
@@ -1650,46 +1679,35 @@ function getWorkPlaneMachineABC(_section, rotate) {
 }
 // <<<<< INCLUDED FROM include_files/getWorkPlaneMachineABC.cpi
 // >>>>> INCLUDED FROM include_files/writeToolCall.cpi
-function writeToolCall(tool, insertToolCall) {
-  if (!isFirstSection()) {
-    writeStartBlocks(!getProperty("safeStartAllOperations") && insertToolCall, function () {
-      writeRetract(Z); // write optional Z retract before tool change if safeStartAllOperations is enabled
-    });
+function writeToolCall(tool) {
+  var inspectionStop = !isFirstSection() && getProperty("optionalStop");
+  if (inspectionStop) {
+    setMachiningAuxiliaries(COOLANT_OFF, false);
+    writeBlock(mFormat.format(47)); // present the outgoing tool while preserving the tilted plane
+    writeBlock(mFormat.format(1));
+    forceCoolant = true;
   }
-  writeStartBlocks(insertToolCall, function () {
-    writeRetract(Z);
-    if (!isFirstSection() && insertToolCall) {
-      onCommand(COMMAND_COOLANT_OFF); // turn off coolant on tool change
-    }
-
-    if (!isFirstSection() && getProperty("optionalStop") && insertToolCall) {
-      onCommand(COMMAND_OPTIONAL_STOP);
-    }
-    setTCP(false);
-    writeRetract(Z); // emits M140 if the spindle has not already retracted
-    cancelWorkPlane(true); // explicitly reset even when the previous plane was neutral
-    writeBlock(mFormat.format(48)); // OEM tool-change preparation only
-    // TOOL CALL also starts the GROB hand-tool routine for a tool table entry
-    // with no magazine pocket (G550 tool management, sections 3.4.4-3.4.5).
-    forceSpindleSpeed = false;
-    writeToolBlock(
-      "TOOL CALL", getProperty("toolAsName") ? "\"" + (tool.description.toUpperCase()) + "\"" : tool.number,
-      getSpindleAxisLetter(machineConfiguration.getSpindleAxis()),
-      formatToolSpindleSpeed(tool, spindleSpeed)
-    );
-    forceWorkPlane(); // re-establish the incoming operation's plane even when A/B are unchanged
-    writeBlock(mFormat.format(126)); // re-establish shortest path for the cyclic B axis after the G-reset
-    writeComment(tool.comment);
-    var preloadTool = getProperty("toolAsName") ? getNextTool(tool.description != getFirstTool().description, "description") : getNextTool(tool.number != getFirstTool().number);
-    if (getProperty("preloadTool") && preloadTool && !preloadTool.manualToolChange) {
-      writeBlock("TOOL DEF", getProperty("toolAsName") ? "\"" + (preloadTool.description.toUpperCase()) + "\"" : preloadTool.number);
-    }
-    state.retractedZ = false; // force retract with the new tool length
-    writeRetract(Z);
-  });
-  if (typeof forceModals == "function" && (insertToolCall || getProperty("safeStartAllOperations"))) {
-    forceModals();
+  writeBlock(mFormat.format(48)); // retract to the tunnel entrance and clear the plane and datum shift
+  state.twpIsActive = false;
+  forceWorkPlane(); // re-establish the incoming plane even when both tools use the same angles
+  forceSpindleSpeed = false;
+  writeToolBlock(
+    "TOOL CALL", getProperty("toolAsName") ? "\"" + (tool.description.toUpperCase()) + "\"" : tool.number,
+    getSpindleAxisLetter(machineConfiguration.getSpindleAxis()),
+    formatToolSpindleSpeed(tool, spindleSpeed)
+  );
+  writeBlock(mFormat.format(126)); // re-establish shortest path for the cyclic B axis after the G-reset
+  writeComment(tool.comment);
+  var preloadTool = getProperty("toolAsName") ? getNextTool(tool.description != getFirstTool().description, "description") : getNextTool(tool.number != getFirstTool().number);
+  if (getProperty("preloadTool") && preloadTool && !preloadTool.manualToolChange) {
+    writeBlock("TOOL DEF", getProperty("toolAsName") ? "\"" + (preloadTool.description.toUpperCase()) + "\"" : preloadTool.number);
   }
+  if (inspectionStop) {
+    setMachiningAuxiliaries(COOLANT_OFF, true);
+  }
+  state.retractedZ = false; // establish indexing clearance with the incoming tool length
+  writeRetract(Z);
+  forceModals();
 }
 // <<<<< INCLUDED FROM include_files/writeToolCall.cpi
 // >>>>> INCLUDED FROM include_files/startSpindle.cpi
@@ -1961,6 +1979,42 @@ var washdownModes = [];
 var activeWashdownMode;
 var hasWashdownOverrides = false;
 
+var programExtractionCode;
+var activeExtractionCode;
+var extractionTiming;
+var sectionExtractionCodes = [];
+
+function extractionCode(level) {
+  switch (level) {
+  case "off": return 40;
+  case "30":  return 41;
+  case "100": return 42;
+  }
+  error(subst(localize("Unknown enclosure extraction level '%1'."), level));
+}
+
+function initializeExtraction() {
+  var level = String(getProperty("extractionMode"));
+  extractionTiming = String(getProperty("extractionTiming"));
+  // Older NC programs stored timing here and selected the level with a checkbox.
+  if (automaticAuxiliaryModes.some(function(mode) { return mode.id == level; })) {
+    if (level != "false") {
+      extractionTiming = level;
+    }
+    level = level == "false" ? "off" : (String(getProperty("fullExtraction")) == "true" ? "100" : "30");
+  }
+  validate(properties.extractionTiming.values.some(function(mode) { return mode.id == extractionTiming; }),
+    subst(localize("Unknown extraction timing '%1'."), extractionTiming));
+  programExtractionCode = extractionCode(level);
+  for (var i = 0; i < getNumberOfSections(); ++i) {
+    var section = getSection(i);
+    var choice = section.getProperty("operationExtraction", "default");
+    sectionExtractionCodes[section.getId()] = choice == "default" ? programExtractionCode : extractionCode(choice);
+  }
+  // An optional first operation must start its extractor inside its own NC blocks.
+  activeExtractionCode = getNumberOfSections() && !getSection(0).isOptional() ? sectionExtractionCodes[getSection(0).getId()] : 40;
+}
+
 function initializeWashdownModes() {
   var programMode = String(getProperty("useWorkAreaFlushing"));
   for (var i = 0; i < getNumberOfSections(); ++i) {
@@ -1991,7 +2045,7 @@ function coolantNeedsAuxiliaries(coolant) {
   if (tool.type == TOOL_PROBE || !getProperty("useCoolant", true)) {
     return false;
   }
-  return auxiliaryFollowsCoolant(String(getProperty("extractionMode")), coolant) || auxiliaryFollowsCoolant(activeWashdownMode, coolant);
+  return (activeExtractionCode != 40 && auxiliaryFollowsCoolant(extractionTiming, coolant)) || auxiliaryFollowsCoolant(activeWashdownMode, coolant);
 }
 
 function setMachiningAuxiliary(property, mode, onCode, offCode, coolant, running, force) {
@@ -1999,10 +2053,10 @@ function setMachiningAuxiliary(property, mode, onCode, offCode, coolant, running
     state[property] = undefined; // the operator can change the output in manual mode
     return;
   }
-  var active = running && (mode == "running" || auxiliaryFollowsCoolant(mode, coolant));
-  if (force || state[property] !== active) {
-    writeBlock(mFormat.format(active ? onCode : offCode));
-    state[property] = active;
+  var code = running && (mode == "running" || auxiliaryFollowsCoolant(mode, coolant)) ? onCode : offCode;
+  if (force || state[property] !== code) {
+    writeBlock(mFormat.format(code));
+    state[property] = code;
   }
 }
 
@@ -2010,8 +2064,12 @@ function setWashdown(coolant, running, force) {
   setMachiningAuxiliary("useWorkAreaFlushing", activeWashdownMode, 52, 53, coolant, running, force);
 }
 
+function setExtraction(coolant, running, force) {
+  setMachiningAuxiliary("extractionMode", extractionTiming, activeExtractionCode, 40, coolant, running, force);
+}
+
 function setMachiningAuxiliaries(coolant, running, force) {
-  setMachiningAuxiliary("extractionMode", String(getProperty("extractionMode")), getProperty("fullExtraction") ? 42 : 41, 40, coolant, running, force);
+  setExtraction(coolant, running, force);
   setWashdown(coolant, running, force);
 }
 
@@ -2430,6 +2488,7 @@ function defineNewSubprogram(section, subprogramId, subprogramType, initialPosit
     attitude       : section.getProperty("indexedAttitude", "automatic"),
     pressure       : sectionPressures[section.getId()],
     washdown       : washdownModes[section.getId()],
+    extraction     : sectionExtractionCodes[section.getId()],
     subProgram     : subprogram,
     isValid        : isValid,
     initialPosition: initialPosition,
@@ -2442,6 +2501,7 @@ function matchesSubprogramSettings(definition) {
   var pressure = sectionPressures[currentSection.getId()];
   return definition.attitude == currentSection.getProperty("indexedAttitude", "automatic") &&
     definition.washdown == washdownModes[currentSection.getId()] &&
+    definition.extraction == sectionExtractionCodes[currentSection.getId()] &&
     definition.pressure.flood == pressure.flood && definition.pressure.bar == pressure.bar;
 }
 
@@ -2944,7 +3004,7 @@ function writeRetract(axis) {
   validate(axis == Z, localize("G550 automatic retracts use the spindle axis."));
   if (!state.retractedZ) {
     setTCP(false);
-    writeBlock("L M140 MB MAX"); // to the positive spindle-axis limit, before indexing or tool change
+    writeBlock("L M140 MB MAX"); // to the positive spindle-axis limit for indexing or parking
     zOutput.reset();
     state.retractedZ = true;
     machineSimulation({mode:RETRACTTOOLAXIS});
