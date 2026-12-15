@@ -170,12 +170,12 @@ properties = {
     scope      : "operation"
   },
   linearTuningTolerance: {
-    title: "Linear tolerance (mm, 0 = preset)", description: "Allowed contour deviation in mm (Q396). Zero keeps the preset.",
-    group: "tuning", order: 9, type: "number", value: 0, scope: "operation"
+    title: "Linear tolerance (mm, 0 = preset)", description: "Zero keeps the mode preset. To override Q396, enter up to 1.000 mm at 0.001 mm resolution.",
+    group: "tuning", order: 9, type: "number", range: [0, 1], value: 0, scope: "operation"
   },
   rotaryTuningTolerance: {
-    title: "Rotary tolerance (deg, 0 = preset)", description: "Allowed A/B angle deviation in degrees during TCPM (Q397). Zero keeps the preset.",
-    group: "tuning", order: 10, type: "number", value: 0, scope: "operation"
+    title: "Rotary tolerance (deg, 0 = preset)", description: "Zero keeps the mode preset. To override the A/B angle tolerance during TCPM (Q397), enter up to 1.000 degree at 0.001 degree resolution.",
+    group: "tuning", order: 10, type: "number", range: [0, 1], value: 0, scope: "operation"
   },
   tableLoadClass: {
     title: "Table load class", description: "Cycle 331 for the combined workpiece and fixture mass. Applies to the entire NC program.",
@@ -616,11 +616,17 @@ function writeTuningMode(mode, linearTolerance, rotaryTolerance) {
   var tolerances = [linearTolerance, rotaryTolerance];
   for (var i = 0; i < tolerances.length; ++i) {
     var value = tolerances[i];
-    if (value !== undefined && value !== 0) {
-      validate(isFinite(value) && value > 0 && ratioFormat.getResultingValue(value) > 0,
-        localize("Cycle 332 tolerances must be positive at 0.001 resolution, or zero for the mode preset."));
-      words.push(formatQword(i == 0 ? "Q396" : "Q397", ratioFormat.format(value), i == 0 ? "TOLERANCE MM" : "ROTARY TOLERANCE DEG"));
+    if (typeof value == "string" && value.trim() != "") {
+      value = Number(value);
     }
+    // Existing Fusion operations can store -1 for an unset tolerance.
+    if (value === undefined || value === 0 || value === -1) {
+      continue;
+    }
+    var parameter = i == 0 ? "Q396" : "Q397";
+    validate(typeof value == "number" && isFinite(value) && value > 0 && value <= 1 && ratioFormat.getResultingValue(value) > 0,
+      subst(localize("Invalid Cycle 332 %1 tolerance '%2'. Use 0 for the mode preset, or a positive override up to 1.000 at 0.001 resolution."), parameter, tolerances[i]));
+    words.push(formatQword(parameter, ratioFormat.format(value), i == 0 ? "TOLERANCE MM" : "ROTARY TOLERANCE DEG"));
   }
   writeBlock(words.join(EOL_));
   activeTuningMode = mode;
