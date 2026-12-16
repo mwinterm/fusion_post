@@ -6,11 +6,13 @@
 2. Import [GROB G550.mch](./GROB%20G550.mch) into the **Machine Library**, then select it in the Manufacture setup. Link the imported post to the machine so its operation properties appear under **Post Process**.
 3. Select **Grob_G550_TNC530** when posting the NC program. The main output is a conversational HEIDENHAIN `.h` file. [Autodesk Post Library instructions](https://help.autodesk.com/cloudhelp/ENU/Fusion-CAM/files/MFG-ADD-POST-PROCESSOR-TO-LIBRARY.htm)
 
+Under **Save in the document → Name**, Fusion proposes the NC program browser name from its manufacturing defaults. For example, enter `Grob_1001` there and keep **Name/number** and **File name** at `1001` to produce `1001.h`. The default for this field is shared across posts.
+
 ## Machine setup
 
 The coordinate reference is the [Fusion G550 machine definition](./GROB%20G550.mch). The built-in configuration uses its linear travel limits in machine coordinates: X −400 to +400 mm, Y −370 to +650 mm and Z +85 to +1105 mm. X and Z move the spindle head, and Y moves the table. The G550 has no pallet changer. The A trunnion carries the B rotary table. At neutral, spindle Z is horizontal, A rotates about X and B rotates about Y. Align the Fusion setup with the machine preset in that orientation. **A travel is −180° through +45°. B rotates continuously in either direction with no travel limit.** The built-in post writes B angles from 0° to 360° and wraps the displayed angle on successive turns.
 
-If you select a Fusion machine definition, configure B for continuous rotation. The post accepts both wrapped and unbounded B angles and uses the definition's measured offsets, travel limits and simulation model.
+If you select a Fusion machine definition, configure B for continuous rotation. The post accepts both wrapped and unbounded B angles and uses the definition's measured offsets, travel limits and simulation model. The supplied definition references G550 simulation model v3 and sets the machine Y home to +600 mm. **Park Y at program end** commands a separate position at machine Y+555 mm.
 
 Indexed machining uses `PLANE AXIAL`, which requires the PLANE software option and FCL 3 on the iTNC 530. The post commands both table angles explicitly and transforms the cutting coordinates for the operation's XY orientation. This handles the top face at A−90° with a nonzero B angle. Simultaneous machining defaults to `FUNCTION TCPM F TCP AXIS POS PATHCTRL AXIS` and `FUNCTION RESET TCPM`. Turn off **Use function TCPM** to output `M128` and `M129`. [HEIDENHAIN programming manual, PLANE AXIAL](https://content.heidenhain.de/doku/tnc_guide/pdf_files/iTNC530/60642x-04/bhb/737759-23.pdf#page=506)
 
@@ -30,9 +32,9 @@ For example, A−30° B+20° and A−150° B+200° give the same tool direction.
 
 ## Machining accuracy
 
-**Preferences → GROB tuning mode** sets the program default for Cycle 332. It defaults to **Standard**. Under **Post Process → Machining accuracy → GROB tuning mode**, each operation defaults to **Use post setting**. Choose **Standard** (Q395=0), **Accurate (Genau)** (1), **Smooth (Sauber)** (2), or **Roughing (Schruppen)** (3) to override the program for that operation.
+**Preferences → GROB tuning mode** sets the program default for Cycle 332. It defaults to **Standard**. Under **Post Process → Machining accuracy → GROB tuning mode**, each operation defaults to **Use post setting**. Choose **Standard** (Q395=0), **Accurate (Genau)** (1), **Smooth (Sauber)** (2), or **Roughing (Schruppen)** (3) to override the program for that operation. The linear presets listed in the post are 0, 0.005, 0.020 and 0.100 mm respectively.
 
-Each operation writes Cycle 332 before its approach. Under **Machining accuracy**, **Linear tolerance (mm, 0 = preset)** sets Q396 and **Rotary tolerance (deg, 0 = preset)** sets Q397 for TCPM. Leave either at 0 to omit that parameter and use the selected mode’s preset. Existing Fusion operations that saved either field as `-1` also use the preset for that field. Explicit overrides can be up to 1.000 mm or 1.000° and are rounded to 0.001 mm or 0.001°. Both fields keep their stated units in inch programs. At program end the post restores **Standard** and its presets after a custom mode or tolerance. Cycle 332 controls GROB tuning.
+Each operation writes Cycle 332 before its approach. Under **Machining accuracy**, **Linear tolerance (mm, 0 = preset)** sets Q396 and **Rotary tolerance (deg, 0 = preset)** sets Q397 for TCPM. Leave either at 0 to omit that parameter and use the selected mode’s preset. Existing Fusion operations that saved either field as `-1` also use the preset for that field. Explicit overrides can be up to 1.000 mm or 1.000° and must still be positive after rounding to 0.001 mm or 0.001°. For example, a linear value of 0.020 and rotary value of 0 writes only the Q396 override. The control supplies the rotary preset. Both fields keep their stated units in inch programs. At program end the post restores **Standard** and its presets after a custom mode or tolerance. Cycle 332 controls GROB tuning.
 
 **Table load class** applies once per program before the first rotary move. **Use machine setting** leaves the installed B-axis drive tuning in effect. For a known combined fixture and workpiece mass, choose **Up to 270 kg**, **Over 270 to 540 kg** or **Over 540 to 800 kg**. These write Cycle 331 with Q1591=1, 2 or 3. The post leaves the class set at program end. Confirm the active class when the setup changes.
 
@@ -52,7 +54,7 @@ Use these metric settings as the starting point for the G550. Fusion applies the
 
 ## Program output
 
-**Write version** and **Show notes** default to on. The header includes the numeric CPS `$Revision`, the posting computer’s local creation date and time, work offsets, coolant settings, and extraction and washdown modes. The revision field currently carries Autodesk base revision `44245` and changes when that field is updated. The timestamp uses `YYYY-MM-DD  HH:MM:SS`. Offset 0 is printed as `active preset`. Operation notes appear as comments at the start of each operation.
+**Write version** and **Show notes** default to on. The header includes the numeric CPS `$Revision`, the posting computer’s local creation date and time, work offsets, coolant settings, extraction level and timing, and washdown mode. The header flags operation-specific extraction levels that differ from the program default. The revision field currently carries Autodesk base revision `44245` and changes when that field is updated. The timestamp uses `YYYY-MM-DD  HH:MM:SS`. Offset 0 is printed as `active preset`. Operation notes appear as comments at the start of each operation.
 
 **Parametric feed** defaults to off. Turn it on to use Q parameters for eligible milling feeds. For example, editing the cutting feed assigned to `Q50` changes the moves that use `FQ50` until the program reassigns it. Drilling cycles keep their own feed parameters.
 
@@ -81,9 +83,17 @@ After every tool load, the post recalculates the working plane from the incoming
 
 To reload the same tool, insert **Manual NC → Force Tool Change** before the next operation. The post then restores the spindle and working plane and uses that operation's programmed approach. A native CAM tool-load record embedded inside a cutting operation stops posting because it has no programmed re-entry after the retract.
 
-Requesting **Manual NC → Tool Break Control**, **Manual NC → Measure Tool**, or **Break control** on a tool stops posting with a BLUM-specific message. The installed BLUM cycles still need to be documented. Ordinary tool changes post normally.
-
 Mist and pallet-change requests stop posting. On this machine `M25` means travel to the basic position. GROB cycle 320 assigns or exchanges a pallet and is excluded.
+
+## BLUM tool laser
+
+For measurement before cutting, open the operation’s **Post Process → BLUM tool laser → Measure tool before operation**. The default is **Off**. Cycle 583 measures centered length. Cycle 584 measures off-center length, radius, or both. **Length, radius and edge check (584)** adds a cutting-edge check. Both measuring cycles use three readings with a 0.010 mm repeat tolerance and write the selected dimensions to `TOOL.T`, clearing their wear corrections. Back up the tool row before commissioning.
+
+**Manual NC → Measure Tool** measures the tool used by the preceding operation. At program start it waits for the first numbered tool call. Without an explicit measurement selection the post uses 583 for drills, center drills and spot drills, and 584 for flat end mills and face mills. For other geometries, select the appropriate cycle in the operation.
+
+**Break control** checks the outgoing tool after its last consecutive operation with that setting, including the final tool in the program. **Manual NC → Tool Break Control** checks the preceding operation’s tool at that point. Set **Break control method** in that operation. **Automatic by tool geometry** uses a centered pulling check (586) for drills and an edge check (585) for multi-flute flat end mills and face mills with zero corner radius. For other tools choose a verified pulling or pushing direction, radial offset (`Q357`) and core-minus-tip correction (`Q359`). **Straight cutting edges at LOFFS (585)** checks one revolution at the tool-table height. Cycle 585 uses `CUT`, `LOFFS` and `RBREAK`. Cycle 586 uses the measured length and `LBREAK`.
+
+Verify the installed BLUM V5F cycles, calibration and neutral-table clearance on the warmed machine. Enter approximate L and R within 5 mm of the real geometry and verify the actual cutting-edge offsets `ROFFS` and `LOFFS` for 584. The optional 584 edge check also needs `CUT` and `RBREAK`. Use a numbered clockwise tool above 360 RPM. The post retracts, turns off cutting coolant and managed washdown, positions A/B at zero, and runs the cycle with the active tool. A nonzero `Q199` branches to alarm 1072 before cutting can resume. Laser calibration (581), thermal compensation (582), and rounded profile inspection/measurement (587/588) remain machine-side procedures. The profile cycles require verified laser calibration and tool-specific profile geometry. See BLUM LaserControl V5F, pp. 22–26 and 34–53.
 
 ## Centering and deep drilling
 
@@ -95,7 +105,11 @@ Fusion’s **Deep drilling – full retract** operation uses Cycle 205. It uses 
 
 **Probe WCS** sets a preset on the iTNC. **Probe Geometry** measures a feature and applies the selected tolerance checks. Both support faces, channels, walls, holes, bosses, and XY corners. A two-contact corner measures one position on each face. With four contacts the control can also determine the angle. To update cutter wear, probe a feature with one unambiguous size or direction. For XY feature cycles, align the operation axes with the indexed table frame. A WCS update uses the setup's WCS orientation.
 
-For a **partial bore or boss**, select three equally spaced contacts, 5° to 120° apart in either direction. Select the hole-with-island variant when the probe must retract between contacts. For a **pitch circle**, three plain holes support both a center datum (Cycle 416) and a measurement (Cycle 430). Probe Geometry can also fit a circle to three or more equally spaced bosses or holes.
+For a **partial bore or boss**, select three equally spaced contacts, 5° to 120° apart in either direction. Select the hole-with-island variant when the probe must retract between contacts. For a **pitch circle**, three plain holes support both a center datum (Cycle 416) and a measurement (Cycle 430). Four equally spaced plain holes support a center datum with Cycle 418. The iTNC intersects the lines from holes 1–3 and 2–4. This can differ from a circle fitted to all four measured centers. Probe Geometry can also fit a circle to three or more equally spaced bosses or holes.
+
+Before contact probing, check stylus runout below 5 µm and calibrate effective length, ball radius and center offset against a known ring. Repeat after a stylus or break-pin change, a measuring-feed change, or irregular results (GROB *Messtaster*, pp. 6–12). For an X or Y channel with an island, **Probe Geometry** uses Cycle 425 with a start beside the positive wall and `Q301=1` for clearance between the contacts. Verify space for the stylus on both sides and set Clearance Height above the island and fixtures. This option requires the extended Cycle 425 introduced with iTNC software 34049x-05. [HEIDENHAIN cycle changes](https://content.heidenhain.de/doku/tnc_guide/pdf_files/iTNC530/34049x-07/diniso/670_391-22.pdf#page=18)
+
+The training manual also describes basic rotation from two holes (401) or two studs (402), and measuring a plane from three independent points (431). The current Fusion mappings do not supply those sets of centers or points as a single operation. Use the corresponding controller cycle when those specific results are required. **Inspect Surface** reports individual measured points through Cycle 4.
 
 When **Print Results** is selected for a fitted pitch circle or a four-contact corner, the post generates `G550_PCD.A` or `G550_CORNER.A` beside the NC file. Copy the generated format file to `TNC:\AUTODESK\`. The control writes the resulting text report in the NC program directory. Probing stays in the main NC program so its result and error labels remain available.
 
@@ -109,7 +123,7 @@ When **Print Results** is selected for a fitted pitch circle or a four-contact c
 
 ## Chip conveyor
 
-In the operation's **Post Process** tab, set **Chip conveyor**. **On** runs continuously. **Off** stops the conveyor with `M50`. **Timed** repeats the **Chip conveyor on time (s)** and **Chip conveyor off time (s)**. Each field accepts 5–1000 whole seconds. The defaults are 25 seconds on and 75 seconds off. **Manual** is the default for existing jobs and leaves control to the operator or Manual NC.
+In the operation's **Post Process** tab, set **Chip conveyor**. **On (continuous)** runs continuously. **Off** stops the conveyor with `M50`. **Timed** repeats the **Chip conveyor on time (s)** and **Chip conveyor off time (s)**. Each field accepts 5–1000 whole seconds. The defaults are 25 seconds on and 75 seconds off. **Manual (no automatic control)** is the default and leaves control to the operator or Manual NC.
 
 GROB Cycle 329 starts the conveyor when defined. Timed mode uses `Q1508` for run time and `Q1509` for pause time. On uses `Q1509=0` to select continuous running even after a timed interval. Consecutive mandatory operations with identical settings share the running timer. A managed run stops at program end, before an operation under manual conveyor control, and at an optional-section boundary. See *GROB-Zyklen*, p. 5.
 
@@ -122,6 +136,8 @@ In the operation’s **Post Process → Enclosure extraction → Extraction leve
 The post’s **Work-area washdown** setting supplies the default for every operation. In an operation, open **Post Process → Washdown → Work-area washdown**. **Use post setting** inherits that default. Any other choice applies only to that operation.
 
 Select **No washdown** to keep flushing off, even during through-tool drilling. **No automatic control** hands control to the operator. **With high-pressure coolant** and **With any liquid coolant** follow the conditions below. **While the operation is running** also flushes during dry cutting or probing and pauses for programmed stops. The next operation uses its own selection.
+
+Older NC programs can store extraction timing and a separate **Use 100% extraction (M42)** checkbox. For an active timing mode, the post uses the saved timing and selects 30% with the checkbox cleared or 100% with it selected. An old **No automatic control** extraction setting maps to **No extraction**.
 
 A saved washdown setting of On selects **With any liquid coolant**.
 

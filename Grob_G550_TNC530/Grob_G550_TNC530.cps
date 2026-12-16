@@ -69,7 +69,8 @@ groupDefinitions = {
   coolantSelection: {title:"Coolant pressure", collapsed:false, order:3},
   tuning: {title:"Machining accuracy", collapsed:false, order:4},
   washdown: {title:"Washdown", collapsed:false, order:5},
-  extraction: {title:"Enclosure extraction", collapsed:false, order:6}
+  extraction: {title:"Enclosure extraction", collapsed:false, order:6},
+  blum: {title:"BLUM tool laser", collapsed:true, order:7}
 };
 properties = {
   indexedAttitude: {
@@ -85,6 +86,27 @@ properties = {
     ],
     value: "automatic",
     scope: "operation"
+  },
+  blumMeasurement: {
+    title: "Measure tool before operation", group: "blum", order: 1, type: "enum",
+    description: "Measure the loaded tool before this operation. Cycle 583 measures on center. Cycle 584 uses the cutting-edge offsets in TOOL.T. Measurement writes the selected dimensions and clears their wear corrections.",
+    values: [{title:"Off", id:"off"}, {title:"Centered length (583)", id:"center"},
+      {title:"Off-center length and radius (584)", id:"both"}, {title:"Off-center length (584)", id:"length"},
+      {title:"Radius (584)", id:"radius"}, {title:"Length, radius and edge check (584)", id:"edges"}], value: "off", scope: "operation"
+  },
+  blumBreakDirection: {
+    title: "Break control method", group: "blum", order: 2, type: "enum",
+    description: "Used when Break control or Manual NC Tool Break Control requests a check. Automatic uses 586 for centered drills and 585 for flat or face mills with straight edges. Cycle 585 checks each edge at TOOL.T LOFFS using CUT and RBREAK. Pull and Push select the direction for 586.",
+    values: [{title:"Automatic by tool geometry", id:"auto"}, {title:"Pull out of beam", id:"pull"},
+      {title:"Push into beam", id:"push"}, {title:"Straight cutting edges at LOFFS (585)", id:"edges"}], value: "auto", scope: "operation"
+  },
+  blumRadialOffset: {
+    title: "Break control radial offset (mm)", group: "blum", order: 3, type: "number", value: 0,
+    description: "Q357 distance from the tool axis to the checking point. Must be less than the tool radius.", scope: "operation"
+  },
+  blumLengthCorrection: {
+    title: "Break control length correction (mm)", group: "blum", order: 4, type: "number", value: 0,
+    description: "Q359 measured core length minus tip length. Enter a negative value for a recessed core.", scope: "operation"
   },
   chipConveyor: {
     title      : "Chip conveyor",
@@ -639,10 +661,7 @@ function onSection() {
       currentSection.getParameter("operation-comment", currentSection.getId() + 1)));
     return;
   }
-  if (tool.breakControl) {
-    onCommand(COMMAND_BREAK_CONTROL);
-    return;
-  }
+  blumInSection = true;
   var forceSectionRestart = optionalSection && !currentSection.isOptional();
   optionalSection = currentSection.isOptional();
   var insertToolCall = isToolChangeNeeded(getProperty("toolAsName") ? "description" : "number") || forceSectionRestart;
@@ -694,17 +713,30 @@ function onSection() {
     writeSectionNotes();
   }
 
+  var measurement = currentSection.getProperty("blumMeasurement", "off");
+  var measureBefore = leadingBlumMeasurement || measurement != "off";
+  leadingBlumMeasurement = false;
   // tool change
   if (insertToolCall) {
     if (!isFirstSection()) {
       onCommand(COMMAND_STOP_SPINDLE);
     }
     writeToolCall(tool);
+  }
+  if (measureBefore) {
+    writeBlumCycle(currentSection, true, spindleSpeed);
+  }
+  if (insertToolCall || measureBefore) {
     if (tool.type != TOOL_PROBE) {
       onCommand(tool.clockwise ? COMMAND_SPINDLE_CLOCKWISE : COMMAND_SPINDLE_COUNTERCLOCKWISE);
     }
   } else {
     startSpindle(tool, insertToolCall);
+  }
+
+  if (restoreAuxiliariesAfterBlum) {
+    setMachiningAuxiliaries(COOLANT_OFF, true);
+    restoreAuxiliariesAfterBlum = false;
   }
 
   // write parametric feedrate table
@@ -869,10 +901,14 @@ function onCommand(command) {
     conveyorBlock = "M50";
     return;
   case COMMAND_BREAK_CONTROL:
-    error(localize("Tool Break Control requested. The G550 BLUM breakage-check cycle is not configured in this post."));
-    return;
   case COMMAND_TOOL_MEASURE:
-    error(localize("Measure Tool requested. The G550 BLUM tool-measuring cycle is not configured in this post."));
+    validate(!blumInSection, localize("Place a BLUM Manual NC command between operations so the next approach can be re-established."));
+    if (!lastBlumSection && command == COMMAND_TOOL_MEASURE) {
+      leadingBlumMeasurement = true;
+    } else {
+      validate(lastBlumSection, localize("Tool Break Control needs a preceding operation with a loaded tool."));
+      writeBlumCycle(lastBlumSection, command == COMMAND_TOOL_MEASURE, lastBlumSpeed);
+    }
     return;
   case COMMAND_PROBE_ON:
   case COMMAND_PROBE_OFF:
@@ -894,6 +930,84 @@ function onCommand(command) {
   } else {
     onUnsupportedCommand(command);
   }
+}
+
+var lastBlumSection;
+var lastBlumSpeed;
+var leadingBlumMeasurement = false;
+var blumInSection = false;
+var blumErrorLabel = false;
+var restoreAuxiliariesAfterBlum = false;
+
+function writeBlumCycle(section, measure, rpm) {
+  var cutter = section.getTool();
+  validate(!getProperty("toolAsName") && cutter.number > 0 && cutter.type != TOOL_PROBE,
+    localize("BLUM needs a numbered cutting tool loaded by TOOL CALL. Disable Tool as name and select a cutting tool."));
+  validate(cutter.clockwise && checkedSpindleSpeed(rpm) > 360,
+    localize("This BLUM rotating-tool sequence requires a clockwise tool and more than 360 RPM. Lower S values can select spindle orientation."));
+  var drill = cutter.type == TOOL_DRILL || cutter.type == TOOL_DRILL_CENTER || cutter.type == TOOL_DRILL_SPOT;
+  var endOrFaceMill = cutter.type == TOOL_MILLING_END_FLAT || cutter.type == TOOL_MILLING_FACE;
+  var direction = section.getProperty("blumBreakDirection", "auto");
+  var words;
+  if (measure) {
+    var mode = section.getProperty("blumMeasurement", "off");
+    validate(["off", "center", "both", "length", "radius", "edges"].indexOf(mode) >= 0,
+      localize("Unknown BLUM measurement selection. Select a measuring cycle in the operation."));
+    if (mode == "off") {
+      validate(drill || endOrFaceMill,
+        localize("Choose an explicit BLUM measuring geometry in Measure tool before operation for this tool shape."));
+      mode = drill ? "center" : "both";
+    }
+    words = [mode == "center" ? "TCH PROBE 583 WZ-LAENGE" : "TCH PROBE 584 WZ-LAENGE, WZ-RADIUS", probeQ(350, 0, "MEASURE TOOL")];
+    if (mode != "center") {
+      words.push(probeQ(351, mode == "length" ? 1 : mode == "radius" ? 2 : 0, "MEASUREMENT SCOPE"),
+        probeQ(352, mode == "edges" ? 1 : 0, "EDGE CONTROL"), probeQ(355, -1, "LOWER EDGE / ONE SIDE"));
+    }
+    words.push(probeQ(361, 3, "REPEAT MEASUREMENTS"), probeQ(362, toPreciseUnit(0.01, MM), "REPEAT TOLERANCE"),
+      probeQ(359, 0, "LENGTH CORRECTION"));
+    if (mode != "center") {
+      words.push(probeQ(360, 0, "RADIUS CORRECTION"));
+    }
+  } else if (direction == "edges" || (direction == "auto" && endOrFaceMill && cutter.cornerRadius == 0 && cutter.numberOfFlutes > 1)) {
+    words = ["TCH PROBE 585 SCHNEID.KONTROLLE SF", probeQ(353, 0, "CHECK AT TOOL TABLE LOFFS"),
+      probeQ(354, toPreciseUnit(100, MM), "CHECK FEED"), probeQ(365, 0, "ONE REVOLUTION"),
+      probeQ(368, 0, "CUT FROM TOOL TABLE")];
+  } else {
+    validate(["auto", "pull", "push"].indexOf(direction) >= 0, localize("Unknown BLUM break control method."));
+    validate(direction != "auto" || drill, localize("Select a verified BLUM Break control method for this tool geometry."));
+    var radial = section.getProperty("blumRadialOffset", 0);
+    var correction = section.getProperty("blumLengthCorrection", 0);
+    validate(isFinite(radial) && radial >= 0 && radial <= 999.999 &&
+      xyzFormat.getResultingValue(toPreciseUnit(radial, MM)) < cutter.diameter / 2,
+      localize("BLUM Q357 must be nonnegative and smaller than the cutting radius."));
+    validate(isFinite(correction) && correction >= -99.999 && correction <= 99.999,
+      localize("BLUM Q359 must be within +/-99.999 mm."));
+    words = ["TCH PROBE 586 WZ-BRUCHKONTROLLE", probeQ(356, direction == "push" ? -1 : 1, "CHECK DIRECTION"),
+      probeQ(357, toPreciseUnit(radial, MM), "RADIAL OFFSET"), probeQ(359, toPreciseUnit(correction, MM), "CORE LENGTH CORRECTION")];
+  }
+  if (!measure) {
+    words.push(probeQ(375, 0, "SEQUENTIAL APPROACH"), probeQ(376, toPreciseUnit(50, MM), "SAFETY DISTANCE"));
+  }
+  setCoolant(COOLANT_OFF);
+  setMachiningAuxiliaries(COOLANT_OFF, false);
+  onCommand(COMMAND_STOP_SPINDLE);
+  setTCP(false);
+  writeRetract(Z);
+  setWorkPlane(new Vector(0, 0, 0), true);
+  writeBlock("TOOL CALL", cutter.number, "Z", sOutput.format(rpm)); // BLUM reads this TOOL.T row and spindle speed
+  writeBlock(words.join(EOL_));
+  writeBlock('FN 10: IF Q199 NE +0 GOTO LBL "BLUM_TOOL_ERROR"');
+  blumErrorLabel = true;
+  if (measure) {
+    writeBlock("TOOL CALL", cutter.number, "Z", sOutput.format(rpm)); // activate the measured TOOL.T data
+  }
+  state.retractedZ = false; // BLUM finishes at its own retract plane
+  writeRetract(Z);
+  forceWorkPlane();
+  forceAny();
+  forceSpindleSpeed = true;
+  forceCoolant = true;
+  restoreAuxiliariesAfterBlum = true;
 }
 
 function onSectionEnd() {
@@ -925,10 +1039,18 @@ function onSectionEnd() {
   if (tool.type == TOOL_PROBE) {
     onCommand(COMMAND_PROBE_OFF);
   }
+  lastBlumSection = currentSection;
+  lastBlumSpeed = spindleSpeed;
+  if (tool.breakControl && (isLastSection() || optionalSection != getNextSection().isOptional() ||
+      !getNextSection().getTool().breakControl || isToolChangeNeeded(getNextSection(), getProperty("toolAsName") ? "description" : "number"))) {
+    writeBlumCycle(currentSection, false, spindleSpeed);
+  }
+  blumInSection = false;
   forceAny();
 }
 
 function onClose() {
+  validate(!leadingBlumMeasurement, localize("Measure Tool needs an operation with a numbered cutting tool."));
   var lastOptional = optionalSection;
   optionalSection = false;
   setTCP(false, lastOptional && tcp.isSupportedByMachine);
@@ -971,6 +1093,14 @@ function onClose() {
   if (inspection.results) {
     writeInspectionAbort("INSPECT_PROBE_DATA", "Check the calibrated workpiece probe radius and measuring feed.");
     writeInspectionAbort("INSPECT_NO_CONTACT", "Inspection probe did not touch the part.", 1014);
+  }
+  if (blumErrorLabel) {
+    writeBlock('LBL "BLUM_TOOL_ERROR"');
+    writeComment("BLUM Q199: 1 WEAR / 2 BROKEN TOOL");
+    writeAuxiliariesOff();
+    writeBlock(mFormat.format(5));
+    writeBlock("FN 14: ERROR = 1072");
+    writeBlock(mFormat.format(30));
   }
   if (outputErrorLabel) {
     writeBlock("LBL \"ERROR_OUT_OF_TOLERANCE\"");
@@ -3538,6 +3668,7 @@ function getDisengagementDirection(direction) {
 // >>>>> INCLUDED FROM include_files/probeCycles_heidenhain.cpi
 var outputErrorLabel = false;
 function writeProbeCycle(cycle, x, y, z) {
+  validate(tool.type == TOOL_PROBE, localize("Workpiece probing requires a calibrated workpiece probe tool."));
   var probeGeometry = hasParameter("operation-strategy") && (getParameter("operation-strategy") == "probe_geometry");
   var probeOutputWorkOffset = getParameter("probe-output-work-offset", currentSection.probeWorkOffset);
   if (cycleType != "probing-z" && !isSameDirection(getRotation().right, new Vector(1, 0, 0))) {
@@ -3689,7 +3820,16 @@ function writeProbeCycle(cycle, x, y, z) {
       if (validateProbeResult(probeGeometry, QLvalue)) {
         writeBlock("FN 0: Q157=" + xyzFormat.format(QLvalue));
       }
-      writeBlock([("TCH PROBE 425 " + localize("MEASURE INSIDE WIDTH")), Q328, Q329, Q310, Q272, Q261, Q260, Q311, Q288, Q289, Q281, Q309, Q330].join(EOL_));
+      var slotWords = ["TCH PROBE 425 " + localize("MEASURE INSIDE WIDTH"), Q328, Q329, Q310, Q272, Q261, Q260, Q311, Q288, Q289, Q281, Q309, Q330];
+      if (cycleType.indexOf("with-island") >= 0) {
+        // Start beside the positive wall; the nominal center can be solid stock.
+        var startOffset = nominalWidth1 / 2 - tool.diameter / 2 - probeClearance;
+        validate(startOffset > 0, localize("The slot must have room for the probe and its approach clearance."));
+        var alongX = cycleType == "probing-x-channel-with-island";
+        slotWords[alongX ? 1 : 2] = probeQ(alongX ? 328 : 329, (alongX ? x : y) + startOffset, "PROBE START");
+        slotWords.push(Q320, Q301);
+      }
+      writeBlock(slotWords.join(EOL_));
       logFileName = (cycle.printResults > 0) ? "TCHPR425.TXT" : undefined;
     } else {
       Q311 = formatQword("Q311", xyzFormat.format(nominalWidth1), "SLOT WIDTH");
@@ -4013,14 +4153,26 @@ function writePitchCircleProbe(cycle, x, y, z, measure, preset) {
   var clearance = probeQ(260, Math.max(cycle.clearance, cycle.stock) + tool.diameter / 2, "CLEARANCE HEIGHT");
   validate(!cycle.updateToolWear, localize("The pitch circle locates separate features. Disable cutter wear compensation for this measurement."));
   validate(count >= 3 && Math.floor(count) == count && diameter > 0 && cycle.widthFeature > 0, localize("A pitch circle needs at least three features and positive feature and pitch diameters."));
-  if (hole && count == 3) {
+  if (hole && (count == 3 || (!measure && count == 4))) {
     if (!measure && (cycle.printResults || cycle.outOfPositionAction == "stop-message" || cycle.wrongSizeAction == "stop-message")) {
       writePitchCircleProbe(cycle, x, y, z, true, preset);
     }
-    var words = [measure ? "TCH PROBE 430 MEAS. BOLT HOLE CIRC" : "TCH PROBE 416 DATUM CIRCLE CENTER",
-      probeQ(273, x, "CENTER IN X"), probeQ(274, y, "CENTER IN Y"), probeQ(262, diameter, "PITCH DIAMETER")];
-    for (var i = 0; i < 3; ++i) {
-      words.push(probeQ(291 + i, signedProbeAngle(cycle.pcdStartingAngle + i * 120), "HOLE ANGLE"));
+    var words;
+    if (count == 4) {
+      words = ["TCH PROBE 418 DATUM FROM 4 HOLES"];
+      var coordinates = [268, 270, 316, 318];
+      for (var i = 0; i < 4; ++i) {
+        // Cycle 418 intersects holes 1/3 and 2/4. Supply the holes in angular order.
+        var theta = toRad(cycle.pcdStartingAngle + i * 90);
+        words.push(probeQ(coordinates[i], x + diameter / 2 * Math.cos(theta), "HOLE CENTER X"),
+          probeQ(coordinates[i] + 1, y + diameter / 2 * Math.sin(theta), "HOLE CENTER Y"));
+      }
+    } else {
+      var words = [measure ? "TCH PROBE 430 MEAS. BOLT HOLE CIRC" : "TCH PROBE 416 DATUM CIRCLE CENTER",
+        probeQ(273, x, "CENTER IN X"), probeQ(274, y, "CENTER IN Y"), probeQ(262, diameter, "PITCH DIAMETER")];
+      for (var i = 0; i < 3; ++i) {
+        words.push(probeQ(291 + i, signedProbeAngle(cycle.pcdStartingAngle + i * 120), "HOLE ANGLE"));
+      }
     }
     words.push(height, clearance);
     if (measure) {
@@ -4042,7 +4194,7 @@ function writePitchCircleProbe(cycle, x, y, z, measure, preset) {
     }
     return;
   }
-  validate(measure, localize("Use three plain holes for a pitch-circle datum. Other pitch-circle patterns support geometry measurement."));
+  validate(measure, localize("Use three or four plain holes for a pitch-circle datum. Other pitch-circle patterns support geometry measurement."));
   if (count > 4) {
     for (var sum = 40; sum <= 46; ++sum) {
       writeBlock("FN 0: QL" + sum + " = +0");
