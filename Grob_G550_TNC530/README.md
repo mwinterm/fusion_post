@@ -30,6 +30,20 @@ With the G550 machine and its linked post selected in the setup, edit the operat
 
 For example, A−30° B+20° and A−150° B+200° give the same tool direction. The post recalculates XY for the selected attitude. At exactly A−90° the attitudes meet and either choice accepts the same tilt. If the requested side is unreachable, posting stops with the operation name. Use **Automatic** for simultaneous or polar machining. The posted A/B angles appear in the rotary positioning block before the approach.
 
+When an indexed tool direction exceeds A travel, the post reports the operation name, the A angle or angles that would produce that direction, and the configured limits. Changing **Indexed attitude** can only help if one of those angles falls inside the limits.
+
+### Fusion connections between operations
+
+With post engine revision 50385 or later, the post can use the linking path calculated by Fusion in **Safe** or **Full** connection mode. Look for `; Fusion connection` in the NC file. A fixed-angle connection keeps the table in position. For a rotary connection the post releases the table and follows the Fusion path. If the next operation is indexed, the post establishes its working plane at the arrival angles and clamps the table before cutting.
+
+The connection must use the same tool and work offset at both ends and reach the next operation without a rotary rewind. Tool changes, optional operations, probing or intervening BLUM measurement, explicit indexed attitudes, polar operations and programs using subroutines use the normal G550 section-entry sequence.
+
+### B-axis polar milling test
+
+Open the [Fusion test design](./tests/G550_B_Polar.f3d) through the Fusion Data Panel using **Upload**. The design includes the G550 machine, WCS 1, T100 (Ø6 mm flat end mill) and the operation **B-axis polar contour at A-90**. Regenerate the operation and post the included NC program with the G550 post you want to test.
+
+The toolpath follows a full circle 2 mm above the Ø50 mm model face, 1 mm above the stock. In the NC output, find `L A-90 B+0` before the approach. At A−90° the table’s B axis is parallel to machine Z. During the contour A stays at −90°, TCPM is active with the default settings, and B advances from 0° to 360° at a programmed tool feed of 300 mm/min. The return to A0/B0 comes after the contour and retract.
+
 ## Machining accuracy
 
 **Preferences → GROB tuning mode** sets the program default for Cycle 332. It defaults to **Standard**. Under **Post Process → Machining accuracy → GROB tuning mode**, each operation defaults to **Use post setting**. Choose **Standard** (Q395=0), **Accurate (Genau)** (1), **Smooth (Sauber)** (2), or **Roughing (Schruppen)** (3) to override the program for that operation. The linear presets listed in the post are 0, 0.005, 0.020 and 0.100 mm respectively.
@@ -54,7 +68,7 @@ Use these metric settings as the starting point for the G550. Fusion applies the
 
 ## Program output
 
-The NC header names the post and records the posting computer’s local date and time as `YYYY-MM-DD  HH:MM:SS`. **Write version** is on by default and adds two fields. **Version** identifies the custom G550 release (for example, `2026.12.16.1`). When issuing a release, update `grobPostVersion` in the CPS using the date and a release number for that day. **CPS revision** gives the numeric Autodesk source revision from `$Revision`, currently `44245`.
+The NC header names the post and records the posting computer’s local date and time as `YYYY-MM-DD  HH:MM:SS`. **Write version** is on by default and adds two fields. **Version** identifies the custom G550 release (for example, `2026.12.16.2`). When issuing a release, update `grobPostVersion` in the CPS using the date and a release number for that day. **CPS revision** gives the numeric Autodesk source revision from `$Revision`, currently `44245`.
 
 After the timestamp and version fields, **Tools** lists each tool with its diameter and type. For 3D programs it also shows the tool’s minimum and maximum Z across its operations. Tool comments, vendors and product IDs appear on indented lines when available. **Setup** lists the work offsets in order of first use. Offset 0 appears as `active preset`.
 

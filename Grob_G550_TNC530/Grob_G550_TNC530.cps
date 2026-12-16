@@ -12,7 +12,7 @@
 */
 
 description = "Grob_G550_TNC530";
-var grobPostVersion = "2026.12.16.1"; // Bump for each release of this custom post.
+var grobPostVersion = "2026.12.16.2"; // Bump for each release of this custom post.
 vendor = "GROB";
 vendorUrl = "https://www.grobgroup.com";
 legal = "Copyright (C) 2012-2026 by Autodesk, Inc.";
@@ -30,8 +30,11 @@ if (getCodePage() == 932) { // shift-jis is not supported
 
 capabilities = CAPABILITY_MILLING | CAPABILITY_MACHINE_SIMULATION | CAPABILITY_INSPECTION;
 tolerance = spatial(0.002, MM);
-if (typeof revision == "number" && typeof supportedFeatures != "undefined") {
-  supportedFeatures |= revision >= 50328 ? FEATURE_MACHINE_ROTARY_ANGLES : 0;
+if (typeof setSupportedFeatures == "function" && revision >= 50385) {
+  // r50385 adds the callback for accepting or declining an individual link.
+  setSupportedFeatures({FEATURE_MACHINE_ROTARY_ANGLES:50328, FEATURE_CONNECTIONS_SAFE_MODE:50385, FEATURE_CONNECTIONS_FULL_MODE:50385});
+} else if (typeof supportedFeatures != "undefined" && revision >= 50328) {
+  supportedFeatures |= FEATURE_MACHINE_ROTARY_ANGLES;
 }
 
 minimumChordLength = spatial(0.25, MM);
@@ -655,6 +658,90 @@ function writeTuningMode(mode, linearTolerance, rotaryTolerance) {
   activeTuningOverride = words.length > 2;
 }
 
+// Fusion counts connection sections in section IDs and previous/next queries.
+function adjacentOperation(step) {
+  var section = getSection(currentSection.getId() + step);
+  return section.isConnectionSection && section.isConnectionSection() ? getSection(section.getId() + step) : section;
+}
+
+function sameTablePosition(first, second) {
+  // A has hard stops. Only B can wrap through 360 degrees.
+  return !abcFormat.areDifferent(first.x, second.x) &&
+    !abcFormat.areDifferent(Math.atan2(Math.sin(first.y - second.y), Math.cos(first.y - second.y)), 0);
+}
+
+function onConnectionValidate(before, after) {
+  var from = getSection(before);
+  var to = getSection(after);
+  var link = currentSection;
+  var startTool = from.getTool();
+  var endTool = to.getTool();
+  if (startTool.number != endTool.number || (getProperty("toolAsName") && startTool.description != endTool.description) ||
+      to.getForceToolChange() || from.workOffset != to.workOffset || link.workOffset != from.workOffset ||
+      Vector.diff(from.getGlobalWorkOrigin(), to.getGlobalWorkOrigin()).length > 1e-6 ||
+      from.getPolarMode() != POLAR_MODE_OFF || to.getPolarMode() != POLAR_MODE_OFF ||
+      from.isOptional() || to.isOptional() || startTool.type == TOOL_PROBE || restoreAuxiliariesAfterBlum ||
+      to.getProperty("blumMeasurement", "off") != "off" || getProperty("useSubroutines") != "none" ||
+      from.getProperty("indexedAttitude", "automatic") != "automatic" || to.getProperty("indexedAttitude", "automatic") != "automatic") {
+    return CONNECTION_IMPOSSIBLE; // the regular GROB section entry handles this boundary
+  }
+  var table = getCurrentABC();
+  if (link.isMultiAxis()) {
+    if (!link.isOptimizedForMachine() || !sameTablePosition(table, link.getInitialToolAxisABC())) {
+      return CONNECTION_IMPOSSIBLE;
+    }
+    table = link.getFinalToolAxisABC();
+  } else if (from.isMultiAxis() || to.isMultiAxis() || !isSameDirection(machineConfiguration.getDirection(table), link.workPlane.forward)) {
+    return CONNECTION_IMPOSSIBLE;
+  }
+  var aligned = to.isMultiAxis() ? sameTablePosition(table, to.getInitialToolAxisABC()) :
+    isSameDirection(machineConfiguration.getDirection(table), to.workPlane.forward);
+  return aligned ? CONNECTION_NO_REWIND : CONNECTION_IMPOSSIBLE;
+}
+
+var connectedSectionId = -1;
+var connectionEndABC;
+
+function onConnectionStart() {
+  writeComment("Fusion connection");
+  if (currentSection.isMultiAxis()) {
+    cancelTransformation();
+    cancelWorkPlane();
+    forceWorkPlane();
+    onCommand(COMMAND_UNLOCK_MULTI_AXIS);
+    tcp.isSupportedByOperation = isTCPSupportedByOperation(currentSection);
+    setTCP(tcp.isSupportedByOperation);
+  } else {
+    setRotation(machineConfiguration.getRemainingOrientation(getCurrentABC(), currentSection.workPlane));
+  }
+  forceAny();
+}
+
+function onConnectionEnd() {
+  connectedSectionId = currentSection.getId() + 1;
+  connectionEndABC = currentSection.isMultiAxis() ? currentSection.getFinalToolAxisABC() : getCurrentABC();
+  setCurrentABC(connectionEndABC);
+  forceAny();
+}
+
+// CAM has already positioned all axes at the incoming operation's clearance point.
+function finishConnectedPositioning(section) {
+  var abc = connectionEndABC;
+  tcp.isSupportedByOperation = isTCPSupportedByOperation(section);
+  setTCP(tcp.isSupportedByOperation);
+  if (section.isMultiAxis()) {
+    cancelTransformation();
+  } else {
+    setRotation(machineConfiguration.getRemainingOrientation(abc, section.workPlane));
+    if (!currentWorkPlaneABC || !sameTablePosition(abc, currentWorkPlaneABC)) {
+      writeIndexedPlane(abc, false);
+      onCommand(COMMAND_LOCK_MULTI_AXIS);
+    }
+  }
+  forceAny();
+  return abc;
+}
+
 function onSection() {
   if (currentSection.getProperty("indexedAttitude", "automatic") != "automatic" && (currentSection.isMultiAxis() || isPolarModeActive())) {
     error(subst(localize("Indexed attitude requires a fixed tool axis in operation '%1'. Select Automatic for simultaneous or polar machining."),
@@ -664,10 +751,13 @@ function onSection() {
   blumInSection = true;
   var forceSectionRestart = optionalSection && !currentSection.isOptional();
   optionalSection = currentSection.isOptional();
-  var insertToolCall = isToolChangeNeeded(getProperty("toolAsName") ? "description" : "number") || forceSectionRestart;
-  var newWorkOffset = isNewWorkOffset() || forceSectionRestart;
-  var newWorkPlane = isNewWorkPlane() || forceSectionRestart || (typeof defineWorkPlane == "function" &&
-    Vector.diff(defineWorkPlane(getPreviousSection(), false), defineWorkPlane(currentSection, false)).length > 1e-4);
+  var toolKey = getProperty("toolAsName") ? "description" : "number";
+  var previous = isFirstSection() ? undefined : adjacentOperation(-1);
+  var insertToolCall = isToolChangeNeeded(toolKey) || forceSectionRestart || (previous && previous.getTool()[toolKey] != tool[toolKey]);
+  var newWorkOffset = isNewWorkOffset() || forceSectionRestart || (previous && previous.workOffset != currentSection.workOffset);
+  var connected = currentSection.getId() == connectedSectionId && !insertToolCall;
+  var newWorkPlane = !connected && (isFirstSection() || isNewWorkPlane() || forceSectionRestart ||
+    Vector.diff(defineWorkPlane(previous, false), defineWorkPlane(currentSection, false)).length > 1e-4);
 
   activeWashdownMode = washdownModes[currentSection.getId()];
   var nextExtractionCode = sectionExtractionCodes[currentSection.getId()];
@@ -685,7 +775,7 @@ function onSection() {
     }
   }
 
-  if (insertToolCall || newWorkOffset || newWorkPlane || state.tcpIsActive) {
+  if (!connected && (insertToolCall || newWorkOffset || newWorkPlane || state.tcpIsActive)) {
     if (forceSectionRestart) {
       state.retractedZ = false;
     }
@@ -744,13 +834,13 @@ function onSection() {
     initializeParametricFeeds(insertToolCall);
   }
 
-  if (currentSection.workOffset != 0) {
+  if (!connected && currentSection.workOffset != 0) {
     currentWorkOffset = undefined;
   }
   writeWCS();
   forceXYZ();
 
-  var abc = defineWorkPlane(currentSection, true);
+  var abc = connected ? finishConnectedPositioning(currentSection) : defineWorkPlane(currentSection, true);
   if (tool.type == TOOL_PROBE) {
     onCommand(COMMAND_PROBE_ON);
   }
@@ -768,8 +858,10 @@ function onSection() {
   setOperationConveyor(forceSectionRestart);
   var initialPosition = getFramePosition(currentSection.getInitialPosition());
   var isRequired = insertToolCall || state.retractedZ || (!state.tcpIsActive && tcp.isSupportedByOperation) ||
-    (!isFirstSection() && getPreviousSection().isMultiAxis());
-  writeInitialPositioning(initialPosition, isRequired);
+    (previous && previous.isMultiAxis());
+  if (!connected) {
+    writeInitialPositioning(initialPosition, isRequired);
+  }
 
   // Cycle 241 switches coolant at the deepened starting point and off at hole depth.
   setCoolant(isGunDrillingSection(currentSection) ? COOLANT_OFF : tool.coolant);
@@ -1014,22 +1106,23 @@ function onSectionEnd() {
   if (subprogramsAreSupported()) {
     subprogramEnd();
   }
+  var next = isLastSection() ? undefined : adjacentOperation(1);
   // Stop a managed run before it can carry into manual control or across block skip.
   if (conveyorModes[currentSection.getId()] != "manual" && conveyorBlock != "M50" && (isLastSection() ||
-      getNextSection().isOptional() != optionalSection || conveyorModes[getNextSection().getId()] == "manual")) {
+      next.isOptional() != optionalSection || conveyorModes[next.getId()] == "manual")) {
     onCommand(COMMAND_STOP_CHIP_TRANSPORT);
   }
   // Keep pressure setup and cleanup on the same side of optional block skip.
   if (activeThroughToolBar && (currentCoolantMode == COOLANT_THROUGH_TOOL || currentCoolantMode == COOLANT_FLOOD_THROUGH_TOOL) &&
-      (isLastSection() || optionalSection != getNextSection().isOptional())) {
+      (isLastSection() || optionalSection != next.isOptional())) {
     setCoolant(COOLANT_OFF);
   }
-  if (!isLastSection() && getNextSection().getTool().coolant != tool.coolant) {
+  if (!isLastSection() && next.getTool().coolant != tool.coolant) {
     setCoolant(COOLANT_OFF);
   }
   // End a managed run before manual control or on the same side of a block-skip boundary.
   if (hasWashdownOverrides && (isLastSection() ? optionalSection :
-      getNextSection().isOptional() != optionalSection || washdownModes[getNextSection().getId()] == "false")) {
+      next.isOptional() != optionalSection || washdownModes[next.getId()] == "false")) {
     setWashdown(COOLANT_OFF, false);
   }
   writeProbeLog(); // probe log
@@ -1041,8 +1134,8 @@ function onSectionEnd() {
   }
   lastBlumSection = currentSection;
   lastBlumSpeed = spindleSpeed;
-  if (tool.breakControl && (isLastSection() || optionalSection != getNextSection().isOptional() ||
-      !getNextSection().getTool().breakControl || isToolChangeNeeded(getNextSection(), getProperty("toolAsName") ? "description" : "number"))) {
+  if (tool.breakControl && (isLastSection() || optionalSection != next.isOptional() ||
+      !next.getTool().breakControl || isToolChangeNeeded(next, getProperty("toolAsName") ? "description" : "number"))) {
     writeBlumCycle(currentSection, false, spindleSpeed);
   }
   blumInSection = false;
@@ -1807,6 +1900,18 @@ function getWorkPlaneMachineABC(_section, rotate) {
     controllingAxis = A;
     preference = PREFER_CLOSEST;
   }
+  var forward = _section.workPlane.forward;
+  if (!machineConfiguration.isDirectionSupported(forward)) {
+    // For the G550 A-about-X table carrying B-about-Y, forward.y = -sin(A).
+    var tilt = Math.asin(Math.max(-1, Math.min(1, -forward.y)));
+    var otherTilt = Math.atan2(Math.sin(tilt), -Math.cos(tilt));
+    var limits = machineConfiguration.getAxisU().getRange();
+    error(subst(localize("Operation '%1': the requested tool direction requires A%2%3. Configured G550 A travel is %4 to %5 degrees."),
+      _section.getParameter("operation-comment", _section.getId() + 1), abcFormat.format(tilt),
+      abcFormat.areDifferent(tilt, otherTilt) ? " or A" + abcFormat.format(otherTilt) : "",
+      abcFormat.format(limits.minimum), abcFormat.format(limits.maximum)));
+    return new Vector(0, 0, 0);
+  }
   var abc = _section.getABCByPreference(machineConfiguration, _section.workPlane, currentABC, controllingAxis, preference, settings.machineAngles.options);
   var directionMatches = isSameDirection(machineConfiguration.getDirection(abc), _section.workPlane.forward);
   if (attitude != "automatic") {
@@ -1861,7 +1966,7 @@ function startSpindle(tool, insertToolCall) {
   if (tool.type != TOOL_PROBE) {
     var spindleSpeedIsRequired = insertToolCall || forceSpindleSpeed || isFirstSection() ||
       rpmFormat.areDifferent(spindleSpeed, sOutput.getCurrent()) ||
-      (tool.clockwise != getPreviousSection().getTool().clockwise);
+      (tool.clockwise != adjacentOperation(-1).getTool().clockwise);
 
     writeStartBlocks(spindleSpeedIsRequired, function () {
       if (spindleSpeedIsRequired || operationNeedsSafeStart) {
@@ -1886,7 +1991,7 @@ validate(settings.parametricFeeds, "Setting 'parametricFeeds' is required but no
 function initializeParametricFeeds(insertToolCall) {
   if (getProperty("useParametricFeed") && getParameter("operation-strategy") != "drill" && !currentSection.hasAnyCycle()) {
     if (!insertToolCall && activeMovements && (getCurrentSectionId() > 0) &&
-      ((getPreviousSection().getPatternId() == currentSection.getPatternId()) && (currentSection.getPatternId() != 0))) {
+      ((adjacentOperation(-1).getPatternId() == currentSection.getPatternId()) && (currentSection.getPatternId() != 0))) {
       return; // use the current feeds
     }
   } else {
@@ -3141,25 +3246,31 @@ function forceWorkPlane() {
   currentWorkPlaneABC = undefined;
 }
 
+function writeIndexedPlane(abc, positionAxes) {
+  // On this A/B table the iTNC 530 can reset B with PLANE SPATIAL at A-90.
+  // Define the physical angles with STAY, then position the axes explicitly.
+  if (abc.isNonZero()) {
+    writeBlock("PLANE AXIAL", "A" + abcFormat.format(abc.x), "B" + abcFormat.format(abc.y), "STAY");
+  } else {
+    writeBlock("PLANE RESET STAY");
+  }
+  if (positionAxes) {
+    positionABC(abc, true);
+  }
+  state.twpIsActive = abc.isNonZero();
+  machineSimulation({});
+  currentWorkPlaneABC = abc;
+}
+
 function setWorkPlane(abc, programEnd) {
   var changed = programEnd || currentWorkPlaneABC == undefined ||
     abcFormat.areDifferent(abc.x, currentWorkPlaneABC.x) || abcFormat.areDifferent(abc.y, currentWorkPlaneABC.y);
   writeStartBlocks(changed, function () {
     writeRetract(Z);
-    // On this A/B table the iTNC 530 can reset B with PLANE SPATIAL at A-90.
-    // Define the physical angles with STAY, then position the axes explicitly.
-    if (abc.isNonZero()) {
-      writeBlock("PLANE AXIAL", "A" + abcFormat.format(abc.x), "B" + abcFormat.format(abc.y), "STAY");
-    } else {
-      writeBlock("PLANE RESET STAY");
-    }
-    positionABC(abc, true);
-    state.twpIsActive = abc.isNonZero();
-    machineSimulation({});
+    writeIndexedPlane(abc, true);
     if (programEnd || (!currentSection.isMultiAxis() && !isPolarModeActive())) {
       onCommand(COMMAND_LOCK_MULTI_AXIS);
     }
-    currentWorkPlaneABC = abc;
   });
 }
 
