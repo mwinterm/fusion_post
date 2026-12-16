@@ -12,6 +12,7 @@
 */
 
 description = "Grob_G550_TNC530";
+var grobPostVersion = "2026.12.16.1"; // Bump for each release of this custom post.
 vendor = "GROB";
 vendorUrl = "https://www.grobgroup.com";
 legal = "Copyright (C) 2012-2026 by Autodesk, Inc.";
@@ -218,7 +219,7 @@ properties = {
   },
   writeVersion: {
     title      : "Write version",
-    description: "Write the numeric CPS revision in the NC header.",
+    description: "Show the GROB post release and the CPS header revision at the start of the NC program.",
     group      : "formats",
     type       : "boolean",
     value      : true,
@@ -407,6 +408,7 @@ wcsDefinitions = {
 };
 
 var xyzFormat = createFormat({decimals:(unit == MM ? 3 : 4), forceSign:true});
+var toolDimensionFormat = createFormat({decimals:(unit == MM ? 3 : 4)});
 var abcFormat = createFormat({decimals:3, forceSign:true, scale:DEG});
 var feedFormat = createFormat({decimals:(unit == MM ? 0 : 2), scale:(unit == MM ? 1 : 10)});
 var txyzFormat = createFormat({decimals:(unit == MM ? 7 : 8), forceSign:true});
@@ -476,7 +478,7 @@ var settings = {
   },
   comments: {
     permittedCommentChars: undefined, // letters are not case sensitive, use option 'outputFormat' below. Set to 'undefined' to allow any character
-    prefix               : ";", // specifies the prefix for the comment
+    prefix               : "; ", // leave a space between the comment marker and the text
     suffix               : "", // specifies the suffix for the comment
     outputFormat         : "ignoreCase", // can be set to "upperCase", "lowerCase" and "ignoreCase". Set to "ignoreCase" to write comments without upper/lower case formatting
     maximumLineLength    : 80, // the maximum number of characters allowed in a line, set to 0 to disable comment output
@@ -517,7 +519,11 @@ function writeStructureComment(text) {
   }
 }
 
-/** Writes a separator. */
+// A numbered comment-only block gives the TNC a spacer without adding an instruction.
+function writeCommentGap() {
+  writeBlock(";");
+}
+
 function writeSeparator() {
   writeComment("-------------------------------------");
 }
@@ -542,14 +548,19 @@ function writeCreationHeader() {
   function twoDigits(value) {
     return (value < 10 ? "0" : "") + value;
   }
-  if (getProperty("writeVersion") && typeof getHeaderVersion == "function" && getHeaderVersion()) {
-    writeComment(localize("post version") + ": " + getHeaderVersion());
-  }
+  writeSeparator();
   var created = new Date();
   var date = [created.getFullYear(), twoDigits(created.getMonth() + 1), twoDigits(created.getDate())].join("-");
   var time = [twoDigits(created.getHours()), twoDigits(created.getMinutes()), twoDigits(created.getSeconds())].join(":");
-  writeSeparator();
   writeComment("Program created: " + date + "  " + time);
+  writeSeparator();
+  writeComment("Post processor:      " + description);
+  if (getProperty("writeVersion")) {
+    writeComment("Version:             " + grobPostVersion);
+    if (typeof getHeaderVersion == "function" && getHeaderVersion()) {
+      writeComment("CPS revision:        " + getHeaderVersion());
+    }
+  }
 }
 
 function writeSetupSummary() {
@@ -560,11 +571,13 @@ function writeSetupSummary() {
       offsets.push(offset);
     }
   }
-  var label = "Work offsets: ";
+  writeSeparator();
+  writeComment("Setup");
+  var label = "  Work offsets:      ";
   var line = label;
   for (var j = 0; j < offsets.length; ++j) {
     var value = offsets[j] == 0 ? "active preset" : String(offsets[j]);
-    if (line.length + value.length + 2 > settings.comments.maximumLineLength - 1) {
+    if (line.length + value.length + 2 > settings.comments.maximumLineLength - settings.comments.prefix.length) {
       writeComment(line);
       line = label;
     }
@@ -572,20 +585,6 @@ function writeSetupSummary() {
   }
   if (offsets.length) {
     writeComment(line);
-  }
-  writeComment("Flood only: " + (externalFloodCoolant.on == 17 ? "high (M17)" : "low (M8)") +
-    " / Through-tool: " + (activeThroughToolBar ? activeThroughToolBar + " bar override" : "tool-table P3"));
-  if (sectionPressures.some(function(p) { return p.flood != externalFloodCoolant.on || p.bar != activeThroughToolBar; })) {
-    writeComment("Individual operations override the pressure defaults above.");
-  }
-  var modes = {"false":"manual", highPressure:"high pressure", "true":"any liquid coolant", running:"program running"};
-  writeComment("Extraction default: " + {40:"off", 41:"30% (M41)", 42:"100% (M42)"}[programExtractionCode] + " / Timing: " + modes[extractionTiming]);
-  if (sectionExtractionCodes.some(function(code) { return code != programExtractionCode; })) {
-    writeComment("Individual operations override the extraction level above.");
-  }
-  writeComment("Washdown: " + modes[getProperty("useWorkAreaFlushing")]);
-  if (hasWashdownOverrides) {
-    writeComment("Individual operations override the washdown setting above.");
   }
 }
 
@@ -606,10 +605,11 @@ function onOpen() {
   writeWorkpiece();
 
   writeCreationHeader();
+  writeHeaderToolList();
+  writeHeaderMachineDetails();
   writeSetupSummary();
   writeSeparator();
-  writeProgramHeader();
-  writeSeparator();
+  writeCommentGap();
 
   inspectionStartProgram();
   writeBlock(mFormat.format(127)); // establish the rotary mode before the first tool call
@@ -707,7 +707,7 @@ function onSection() {
     }
   }
 
-  writeSeparator();
+  writeCommentGap();
   writeStructureComment(getParameter("operation-comment", ""));
   if (getProperty("showNotes")) {
     writeSectionNotes();
@@ -1398,18 +1398,28 @@ function formatComment(text) {
   Output a comment.
 */
 function writeComment(text) {
-  if (!text) {
+  var width = settings.comments.maximumLineLength - settings.comments.prefix.length - settings.comments.suffix.length;
+  if (!text || width <= 0) {
     return;
   }
   var comments = String(text).split(/\r?\n/);
-  for (comment in comments) {
-    var _comment = formatComment(comments[comment]);
-    if (_comment) {
-      if (getSetting("comments.showSequenceNumbers", false)) {
-        writeBlock(_comment);
-      } else {
-        writeln(_comment);
+  for (var i = 0; i < comments.length; ++i) {
+    var line = comments[i];
+    while (line.length) {
+      var end = line.length;
+      if (end > width) {
+        var space = line.lastIndexOf(" ", width);
+        end = space > 0 ? space : width;
       }
+      var comment = formatComment(line.substring(0, end));
+      if (comment) {
+        if (getSetting("comments.showSequenceNumbers", false)) {
+          writeBlock(comment);
+        } else {
+          writeln(comment);
+        }
+      }
+      line = line.substring(end).replace(/^ +/, "");
     }
   }
 }
@@ -2325,10 +2335,10 @@ function getCoolantCodes(coolant, format) {
 // >>>>> INCLUDED FROM include_files/writeProgramHeader.cpi
 properties.writeMachine = {
   title      : "Write machine",
-  description: "Output the machine settings in the header of the program.",
+  description: "Add machine details, coolant, extraction and washdown settings to the NC header.",
   group      : "formats",
   type       : "boolean",
-  value      : true,
+  value      : false,
   scope      : "post"
 };
 properties.writeTools = {
@@ -2339,59 +2349,86 @@ properties.writeTools = {
   value      : true,
   scope      : "post"
 };
-function writeProgramHeader() {
-  // dump machine configuration
+function writeHeaderMachineDetails() {
+  if (!getProperty("writeMachine")) {
+    return;
+  }
   var vendor = machineConfiguration.getVendor();
   var model = machineConfiguration.getModel();
   var mDescription = machineConfiguration.getDescription();
-  if (getProperty("writeMachine") && (vendor || model || mDescription)) {
-    writeComment(localize("Machine"));
-    if (vendor) {
-      writeComment("  " + localize("vendor") + ": " + vendor);
-    }
-    if (model) {
-      writeComment("  " + localize("model") + ": " + model);
-    }
-    if (mDescription) {
-      writeComment("  " + localize("description") + ": " + mDescription);
+  writeSeparator();
+  writeComment(localize("Machine"));
+  if (vendor) {
+    writeComment("  " + localize("vendor") + ": " + vendor);
+  }
+  if (model) {
+    writeComment("  " + localize("model") + ": " + model);
+  }
+  if (mDescription) {
+    writeComment("  " + localize("description") + ": " + mDescription);
+  }
+  writeComment("  External flood:    " + (externalFloodCoolant.on == 17 ? "high (M17)" : "low (M8)"));
+  writeComment("  Through-tool:      " + (activeThroughToolBar ? activeThroughToolBar + " bar override" : "tool-table P3"));
+  if (sectionPressures.some(function(p) { return p.flood != externalFloodCoolant.on || p.bar != activeThroughToolBar; })) {
+    writeComment("Individual operations override the pressure defaults above.");
+  }
+  var modes = {"false":"manual", highPressure:"high pressure", "true":"any liquid coolant", running:"program running"};
+  writeComment("  Extraction:        " + {40:"off", 41:"30% (M41)", 42:"100% (M42)"}[programExtractionCode] + " / Timing: " + modes[extractionTiming]);
+  if (sectionExtractionCodes.some(function(code) { return code != programExtractionCode; })) {
+    writeComment("Individual operations override the extraction level above.");
+  }
+  writeComment("  Washdown:          " + modes[getProperty("useWorkAreaFlushing")]);
+  if (hasWashdownOverrides) {
+    writeComment("Individual operations override the washdown setting above.");
+  }
+}
+
+function writeHeaderToolList() {
+  if (!getProperty("writeTools")) {
+    return;
+  }
+  var zRanges = {};
+  if (is3D()) {
+    var numberOfSections = getNumberOfSections();
+    for (var i = 0; i < numberOfSections; ++i) {
+      var section = getSection(i);
+      var zRange = section.getGlobalZRange();
+      var tool = section.getTool();
+      if (zRanges[tool.number]) {
+        zRanges[tool.number].expandToRange(zRange);
+      } else {
+        zRanges[tool.number] = zRange;
+      }
     }
   }
-
-  // dump tool information
-  if (getProperty("writeTools")) {
-    if (false) { // set to true to use the post kernel version of the tool list
-      writeToolTable(TOOL_NUMBER_COL);
-    } else {
-      var zRanges = {};
-      if (is3D()) {
-        var numberOfSections = getNumberOfSections();
-        for (var i = 0; i < numberOfSections; ++i) {
-          var section = getSection(i);
-          var zRange = section.getGlobalZRange();
-          var tool = section.getTool();
-          if (zRanges[tool.number]) {
-            zRanges[tool.number].expandToRange(zRange);
-          } else {
-            zRanges[tool.number] = zRange;
-          }
-        }
+  var tools = getToolTable();
+  if (tools.getNumberOfTools() > 0) {
+    writeSeparator();
+    writeComment(localize("Tools"));
+    for (var i = 0; i < tools.getNumberOfTools(); ++i) {
+      var tool = tools.getTool(i);
+      var comment = (getProperty("toolAsName") ? "\"" + tool.description.toUpperCase() + "\"" : "#" + toolFormat.format(tool.number)) +
+        " D=" + toolDimensionFormat.format(tool.diameter);
+      if (tool.cornerRadius > 0) {
+        comment += " " + localize("CR") + "=" + toolDimensionFormat.format(tool.cornerRadius);
       }
-      var tools = getToolTable();
-      if (tools.getNumberOfTools() > 0) {
-        for (var i = 0; i < tools.getNumberOfTools(); ++i) {
-          var tool = tools.getTool(i);
-          var comment = (getProperty("toolAsName") ? "\"" + tool.description.toUpperCase() + "\"" : "T" + toolFormat.format(tool.number)) + " " +
-          "D=" + xyzFormat.format(tool.diameter) + " " +
-          localize("CR") + "=" + xyzFormat.format(tool.cornerRadius);
-          if ((tool.taperAngle > 0) && (tool.taperAngle < Math.PI)) {
-            comment += " " + localize("TAPER") + "=" + taperFormat.format(tool.taperAngle) + localize("deg");
-          }
-          if (zRanges[tool.number]) {
-            comment += " - " + localize("ZMIN") + "=" + xyzFormat.format(zRanges[tool.number].getMinimum());
-          }
-          comment += " - " + getToolTypeName(tool.type);
-          writeComment(comment);
-        }
+      if ((tool.taperAngle > 0) && (tool.taperAngle < Math.PI)) {
+        comment += " " + localize("TAPER") + "=" + taperFormat.format(tool.taperAngle) + localize("deg");
+      }
+      if (zRanges[tool.number]) {
+        comment += " - " + localize("ZMIN") + "=" + xyzFormat.format(zRanges[tool.number].getMinimum());
+        comment += " - " + localize("ZMAX") + "=" + xyzFormat.format(zRanges[tool.number].getMaximum());
+      }
+      comment += " - " + getToolTypeName(tool.type);
+      writeComment("  " + comment);
+      if (tool.comment) {
+        writeComment("    " + tool.comment);
+      }
+      if (tool.vendor) {
+        writeComment("    " + tool.vendor);
+      }
+      if (tool.productId) {
+        writeComment("    " + tool.productId);
       }
     }
   }

@@ -54,7 +54,11 @@ Use these metric settings as the starting point for the G550. Fusion applies the
 
 ## Program output
 
-**Write version** and **Show notes** default to on. The header includes the numeric CPS `$Revision`, the posting computer’s local creation date and time, work offsets, coolant settings, extraction level and timing, and washdown mode. The header flags operation-specific extraction levels that differ from the program default. The revision field currently carries Autodesk base revision `44245` and changes when that field is updated. The timestamp uses `YYYY-MM-DD  HH:MM:SS`. Offset 0 is printed as `active preset`. Operation notes appear as comments at the start of each operation.
+The NC header names the post and records the posting computer’s local date and time as `YYYY-MM-DD  HH:MM:SS`. **Write version** is on by default and adds two fields. **Version** identifies the custom G550 release (for example, `2026.12.16.1`). When issuing a release, update `grobPostVersion` in the CPS using the date and a release number for that day. **CPS revision** gives the numeric Autodesk source revision from `$Revision`, currently `44245`.
+
+After the timestamp and version fields, **Tools** lists each tool with its diameter and type. For 3D programs it also shows the tool’s minimum and maximum Z across its operations. Tool comments, vendors and product IDs appear on indented lines when available. **Setup** lists the work offsets in order of first use. Offset 0 appears as `active preset`.
+
+**Write machine** is off by default. Turn it on to insert machine details, coolant settings, extraction level and timing, washdown mode, and any operation override notices between **Tools** and **Setup**. A dashed rule and one empty comment block separate the header from the startup commands. **Show notes** is on by default and prints operation notes below each operation heading.
 
 **Parametric feed** defaults to off. Turn it on to use Q parameters for eligible milling feeds. For example, editing the cutting feed assigned to `Q50` changes the moves that use `FQ50` until the program reassigns it. Drilling cycles keep their own feed parameters.
 
