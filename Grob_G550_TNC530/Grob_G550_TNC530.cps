@@ -12,14 +12,14 @@
 */
 
 description = "Grob_G550_TNC530";
-var grobPostVersion = "2026.12.16.2"; // Bump for each release of this custom post.
+var grobPostVersion = "2026.12.17.5"; // Bump for each release of this custom post.
 vendor = "GROB";
 vendorUrl = "https://www.grobgroup.com";
 legal = "Copyright (C) 2012-2026 by Autodesk, Inc.";
 certificationLevel = 2;
 minimumRevision = 45917;
 
-longDescription = "GROB G550 horizontal machining center with A/B tilting table and iTNC 530. Uses PLANE AXIAL for indexing, TCP for simultaneous milling and M140 MB MAX for spindle-axis retracts. No pallet changer.";
+longDescription = "GROB G550 horizontal machining center with A/B tilting table and iTNC 530. Uses PLANE AXIAL for indexing, TCP for simultaneous milling and M47 for tunnel-entrance retracts. No pallet changer.";
 
 extension = "h";
 if (getCodePage() == 932) { // shift-jis is not supported
@@ -90,6 +90,21 @@ properties = {
     ],
     value: "automatic",
     scope: "operation"
+  },
+  angularAlignment: {
+    title: "Angular alignment", group: "probing", order: 1, type: "enum", scope: "operation", value: "fusion",
+    description: "Use Fusion operation preserves the programmed probing strategy. Measure angle only returns the signed error in Q150. Apply basic rotation updates the XY alignment. Align B axis physically aligns the table and updates the setup preset. For a face or side wall at A0, select two points in Inspect Surface.",
+    values: [{title:"Use Fusion operation", id:"fusion"}, {title:"Measure angle only", id:"measure"},
+      {title:"Apply basic rotation", id:"basic"}, {title:"Align B axis", id:"b"}]
+  },
+  indexedProbe403: {
+    title: "Indexed Cycle 403 with automatic axis selection", group: "probing", type: "boolean", scope: "post", value: false,
+    description: "Enable after confirming the installed iTNC supports Cycle 403 in a tilted plane with Q312=0 and aligns B on the selected G550 kinematics. Used only for an explicit Align B axis operation at A-90."
+  },
+  sideBAlignmentLimit: {
+    title: "Commissioned side-wall B correction limit (deg)", group: "probing", type: "number", scope: "post",
+    range: [0, 89.999], value: 0,
+    description: "Zero disables physical correction after two side-wall contacts. After verifying B direction, FN 25 and preset persistence on the installed control, enter the maximum correction cleared for this fixture. The post repeats the measurement before setting B zero and checks the preset after reloading it."
   },
   blumMeasurement: {
     title: "Measure tool before operation", group: "blum", order: 1, type: "enum",
@@ -246,7 +261,7 @@ properties = {
   },
   optionalStop: {
     title      : "Optional stop",
-    description: "After the first load, M47 brings the outgoing tool tip to the tunnel entrance for inspection. With Optional Stop enabled on the TNC, M1 waits for Cycle Start. The post then issues M48 and TOOL CALL. Clear this setting to go directly to M48.",
+    description: "M47 presents the tool at the tunnel entrance before every tool change. After the first load, enable this setting to insert M1 between M47 and TOOL CALL. With Optional Stop enabled on the TNC, M1 waits for Cycle Start.",
     group      : "preferences",
     type       : "boolean",
     value      : true,
@@ -619,7 +634,7 @@ function onOpen() {
   onCommand(COMMAND_STOP_SPINDLE);
   writeBlock(mFormat.format(9)); // establish dry state even when the first tool is a probe
   setMachiningAuxiliaries(COOLANT_OFF, true);
-  writeBlock("TOOL CALL Z", formatComment("SET TOOL AXIS FOR M140"));
+  writeBlock("TOOL CALL Z", formatComment("SET SPINDLE AXIS"));
   if (tcp.isSupportedByMachine) {
     setTCP(false, true);
   }
@@ -631,10 +646,21 @@ function onOpen() {
     validate(/^[1-3]$/.test(loadClass), localize("Invalid G550 table load class."));
     writeBlock("CYCL DEF 331 Gewichtsbeladung" + EOL_ + formatQword("Q1591", loadClass, "TABLE LOAD CLASS"));
   }
+  var firstSection = getNumberOfSections() > 0 ? getSection(0) : undefined;
+  if (firstSection && !firstSection.isOptional()) {
+    writeSectionTuning(firstSection);
+  } else {
+    writeTuningMode(getProperty("tuningMode")); // establish a start state even if the first operation is skipped
+  }
 }
 
-var activeTuningMode;
-var activeTuningOverride;
+function writeSectionTuning(section) {
+  var mode = section.getProperty("operationTuningMode", "default");
+  writeTuningMode(mode == "default" ? getProperty("tuningMode") : mode,
+    section.getProperty("linearTuningTolerance", 0), section.getProperty("rotaryTuningTolerance", 0));
+}
+
+var activeTuningBlock;
 function writeTuningMode(mode, linearTolerance, rotaryTolerance) {
   validate(/^[0-3]$/.test(mode), subst(localize("Invalid GROB Cycle 332 tuning mode '%1'."), mode));
   var words = ["CYCL DEF 332 Tuning", formatQword("Q395", mode, "TUNING MODE")];
@@ -653,9 +679,12 @@ function writeTuningMode(mode, linearTolerance, rotaryTolerance) {
       subst(localize("Invalid Cycle 332 %1 tolerance '%2'. Use 0 for the mode preset, or a positive override up to 1.000 at 0.001 resolution."), parameter, tolerances[i]));
     words.push(formatQword(parameter, ratioFormat.format(value), i == 0 ? "TOLERANCE MM" : "ROTARY TOLERANCE DEG"));
   }
-  writeBlock(words.join(EOL_));
-  activeTuningMode = mode;
-  activeTuningOverride = words.length > 2;
+  var block = words.join(EOL_);
+  if (block != activeTuningBlock) {
+    writeBlock(block);
+    // An optional change can leave either the old or the new tuning active.
+    activeTuningBlock = optionalSection ? undefined : block;
+  }
 }
 
 // Fusion counts connection sections in section IDs and previous/next queries.
@@ -840,18 +869,17 @@ function onSection() {
   writeWCS();
   forceXYZ();
 
-  var abc = connected ? finishConnectedPositioning(currentSection) : defineWorkPlane(currentSection, true);
+  var abc = connected ? finishConnectedPositioning(currentSection) : defineWorkPlane(currentSection, true, insertToolCall);
   if (tool.type == TOOL_PROBE) {
     onCommand(COMMAND_PROBE_ON);
   }
-  if (isInspectionOperation()) {
+  var angularMode = currentSection.getProperty("angularAlignment", "fusion");
+  var angularSurface = isInspectionOperation() && angularMode != "fusion";
+  if (isInspectionOperation() && !angularSurface) {
     inspectionStartSection(); // verify probe data before the first XYZ approach
   }
 
-  // Establish tuning after any M48/tool change and before the approach.
-  var tuningMode = currentSection.getProperty("operationTuningMode", "default");
-  writeTuningMode(tuningMode == "default" ? getProperty("tuningMode") : tuningMode,
-    currentSection.getProperty("linearTuningTolerance", 0), currentSection.getProperty("rotaryTuningTolerance", 0));
+  writeSectionTuning(currentSection);
 
   // prepositioning
   applyCoolantPressure(sectionPressures[currentSection.getId()]);
@@ -859,13 +887,18 @@ function onSection() {
   var initialPosition = getFramePosition(currentSection.getInitialPosition());
   var isRequired = insertToolCall || state.retractedZ || (!state.tcpIsActive && tcp.isSupportedByOperation) ||
     (previous && previous.isMultiAxis());
-  if (!connected) {
+  if (!connected && !angularSurface) {
     writeInitialPositioning(initialPosition, isRequired);
   }
 
   // Cycle 241 switches coolant at the deepened starting point and off at hole depth.
   setCoolant(isGunDrillingSection(currentSection) ? COOLANT_OFF : tool.coolant);
 
+  if (angularSurface) {
+    writeAngularSurfacePair(angularMode, abc, initialPosition);
+    skipRemainingSection(); // The native probing cycles own the complete two-point toolpath.
+    return;
+  }
   if (subprogramsAreSupported() && !isInspectionOperation() && !isProbeOperation()) {
     // Keep probe results and their tolerance-error labels in the same NC program.
     subprogramDefine(initialPosition, abc); // define subprogram
@@ -914,6 +947,7 @@ function onSpindleSpeed(spindleSpeed) {
 }
 
 function onCyclePoint(x, y, z) {
+  state.retractedZ = false; // Native cycles can move the tool without formatting a Z word.
   if (isInspectionOperation()) {
     inspectSurfacePoint(cycle, x, y, z);
   } else if (isProbeOperation()) {
@@ -1125,8 +1159,14 @@ function onSectionEnd() {
       next.isOptional() != optionalSection || washdownModes[next.getId()] == "false")) {
     setWashdown(COOLANT_OFF, false);
   }
-  writeProbeLog(); // probe log
-  if (isInspectionOperation()) {
+  if (pendingAngular403) {
+    // All CAM exit moves in this section precede the physical preset change.
+    writeRetract(Z);
+    runAngular403(pendingAngular403);
+    pendingAngular403 = undefined;
+  }
+  writeProbeLog();
+  if (isInspectionOperation() && currentSection.getProperty("angularAlignment", "fusion") == "fusion") {
     inspection.lastFinishedSection = getCurrentSectionId();
   }
   if (tool.type == TOOL_PROBE) {
@@ -1147,9 +1187,7 @@ function onClose() {
   var lastOptional = optionalSection;
   optionalSection = false;
   setTCP(false, lastOptional && tcp.isSupportedByMachine);
-  if (lastOptional || activeTuningMode != "0" || activeTuningOverride) {
-    writeTuningMode("0"); // restore Standard even if the last operation was skipped
-  }
+  writeTuningMode("0"); // restore Standard if it is not already established on every path
   if (lastOptional) {
     activeExtractionCode = 40; // establish off on both block-skip paths
     if (hasWashdownOverrides) {
@@ -1187,6 +1225,20 @@ function onClose() {
     writeInspectionAbort("INSPECT_PROBE_DATA", "Check the calibrated workpiece probe radius and measuring feed.");
     writeInspectionAbort("INSPECT_NO_CONTACT", "Inspection probe did not touch the part.", 1014);
   }
+  if (checkAngularPreset) {
+    var faults = [["B_ALIGNMENT_PRESET", "B ZERO NOT RETAINED AFTER SETUP PRESET RELOAD"]];
+    if (checkSideAlignment) {
+      faults.push(["B_ALIGNMENT_LIMIT", "ANGLE EXCEEDS THE COMMISSIONED B CORRECTION LIMIT"],
+        ["B_ALIGNMENT_RESIDUAL", "RESIDUAL B ANGLE EXCEEDS 0.01 DEG - CHECK SETUP AND AXIS DIRECTION"]);
+    }
+    for (var fault = 0; fault < faults.length; ++fault) {
+      writeBlock("LBL", inspectionString(faults[fault][0]));
+      writeComment(faults[fault][1]);
+      writeAuxiliariesOff();
+      writeBlock("FN 14: ERROR = 1072");
+      writeBlock("M30");
+    }
+  }
   if (blumErrorLabel) {
     writeBlock('LBL "BLUM_TOOL_ERROR"');
     writeComment("BLUM Q199: 1 WEAR / 2 BROKEN TOOL");
@@ -1213,7 +1265,7 @@ var tcp = {isSupportedByControl:getSetting("supportsTCP", true), isSupportedByMa
 var state = {
   retractedX              : false, // specifies that the machine has been retracted in X
   retractedY              : false, // specifies that the machine has been retracted in Y
-  retractedZ              : false, // specifies that the machine has been retracted in Z
+  retractedZ              : false, // the current tool is known to be at the tunnel entrance
   tcpIsActive             : false, // specifies that TCP is currently active
   twpIsActive             : false, // specifies that TWP is currently active
   lengthCompensationActive: !getSetting("outputToolLengthCompensation", true), // specifies that tool length compensation is active
@@ -1578,6 +1630,13 @@ function onPassThrough(text) {
       error(localize("This GROB G550 has no pallet changer. Remove the pallet command from Manual NC."));
       return;
     }
+    if (/\b(?:CYCL\s+DEF\s+0*332\b|CALL\s+(?:PGM|LBL)\b)/i.test(code)) {
+      activeTuningBlock = undefined; // Manual NC can set tuning directly or inside the called program.
+    }
+    if (code.trim()) {
+      state.retractedZ = /^\s*M\s*0*47\s*$/i.test(code); // Other manual blocks can move the tool.
+      zOutput.reset();
+    }
     writeBlock(commands[i]);
   }
 }
@@ -1664,7 +1723,6 @@ var TCPOFF = "TCP OFF";
 var TWPON = "TWP ON";
 var TWPOFF = "TWP OFF";
 var TOOLCHANGE = "TOOL CHANGE";
-var RETRACTTOOLAXIS = "RETRACT TOOLAXIS";
 var WORK = "WORK CS";
 var MACHINE = "MACHINE CS";
 var MIN = "MIN";
@@ -1685,7 +1743,7 @@ var isTcpOn;
  * @param {Number} b B axis position (in radians)
  * @param {Number} c C axis position (in radians)
  * @param {Number} feed desired feedrate, automatically set to high/current feedrate if not specified
- * @param {String} mode mode TCPON | TCPOFF | TWPON | TWPOFF | TOOLCHANGE | RETRACTTOOLAXIS
+ * @param {String} mode mode TCPON | TCPOFF | TWPON | TWPOFF | TOOLCHANGE
  * @param {String} coordinates WORK | MACHINE - if undefined, work coordinates will be used by default
  * @param {Number} eulerAngles the calculated Euler angles for the workplane
  * @param {String} rotaryMode SHORTEST | PROGRAMMED - if undefined, the default rotary mode will be used
@@ -1726,7 +1784,7 @@ function machineSimulation(parameters) {
   }
   var mode = parameters.mode;
   var performToolChange = mode == TOOLCHANGE;
-  if (mode !== undefined && ![TCPON, TCPOFF, TWPON, TWPOFF, TOOLCHANGE, RETRACTTOOLAXIS].includes(mode)) {
+  if (mode !== undefined && ![TCPON, TCPOFF, TWPON, TWPOFF, TOOLCHANGE].includes(mode)) {
     error(subst("Mode '%1' is not supported.", mode));
   }
   if (rotaryMode !== undefined && ![SHORTEST, PROGRAMMED].includes(rotaryMode)) {
@@ -1765,9 +1823,6 @@ function machineSimulation(parameters) {
       simulation.setTWPModeByEulerAngles(settings.workPlaneMethod.eulerConvention, eulerAngles.x, eulerAngles.y, eulerAngles.z);
     }
     isTwpOn = true;
-  }
-  if (mode == RETRACTTOOLAXIS) {
-    simulation.retractAlongToolAxisToLimit();
   }
 
   if (debugSimulation) {
@@ -1857,7 +1912,7 @@ function defineMachine() {
 // <<<<< INCLUDED FROM include_files/defineMachine.cpi
 // >>>>> INCLUDED FROM include_files/defineWorkPlane.cpi
 validate(settings.workPlaneMethod, "Setting 'workPlaneMethod' is required but not defined.");
-function defineWorkPlane(_section, _setWorkPlane) {
+function defineWorkPlane(_section, _setWorkPlane, afterToolChange) {
   var abc;
   if (isPolarModeActive()) {
     abc = getCurrentDirection();
@@ -1872,9 +1927,10 @@ function defineWorkPlane(_section, _setWorkPlane) {
   if (_setWorkPlane) {
     if (_section.isMultiAxis() || isPolarModeActive()) {
       cancelWorkPlane();
+      writeRetract(Z);
       positionABC(abc, true);
     } else {
-      setWorkPlane(abc);
+      setWorkPlane(abc, false, afterToolChange);
     }
   }
   tcp.isSupportedByOperation = isTCPSupportedByOperation(_section);
@@ -1934,20 +1990,19 @@ function writeToolCall(tool) {
   var inspectionStop = !isFirstSection() && getProperty("optionalStop");
   if (inspectionStop) {
     setMachiningAuxiliaries(COOLANT_OFF, false);
-    writeBlock(mFormat.format(47)); // present the outgoing tool while preserving the tilted plane
+  }
+  writeRetract(Z); // present the outgoing tool before the inspection stop or tool call
+  if (inspectionStop) {
     writeBlock(mFormat.format(1));
     forceCoolant = true;
   }
-  writeBlock(mFormat.format(48)); // retract to the tunnel entrance and clear the plane and datum shift
-  state.twpIsActive = false;
-  forceWorkPlane(); // re-establish the incoming plane even when both tools use the same angles
   forceSpindleSpeed = false;
   writeToolBlock(
     "TOOL CALL", getProperty("toolAsName") ? "\"" + (tool.description.toUpperCase()) + "\"" : tool.number,
     getSpindleAxisLetter(machineConfiguration.getSpindleAxis()),
     formatToolSpindleSpeed(tool, spindleSpeed)
   );
-  writeBlock(mFormat.format(126)); // re-establish shortest path for the cyclic B axis after the G-reset
+  writeBlock(mFormat.format(126)); // select shortest path for the cyclic B axis
   writeComment(tool.comment);
   var preloadTool = getProperty("toolAsName") ? getNextTool(tool.description != getFirstTool().description, "description") : getNextTool(tool.number != getFirstTool().number);
   if (getProperty("preloadTool") && preloadTool && !preloadTool.manualToolChange) {
@@ -1956,8 +2011,12 @@ function writeToolCall(tool) {
   if (inspectionStop) {
     setMachiningAuxiliaries(COOLANT_OFF, true);
   }
-  state.retractedZ = false; // establish indexing clearance with the incoming tool length
-  writeRetract(Z);
+  state.retractedZ = false; // the outgoing tool's clearance does not establish the incoming tool's position
+  if (currentSection.isMultiAxis() || isPolarModeActive()) {
+    writeRetract(Z);
+    cancelWorkPlane(true); // start rotary positioning in an explicitly unrotated frame, including after block skip
+  }
+  forceWorkPlane(); // reissue the incoming indexed plane even when both tools use the same angles
   forceModals();
 }
 // <<<<< INCLUDED FROM include_files/writeToolCall.cpi
@@ -3262,11 +3321,15 @@ function writeIndexedPlane(abc, positionAxes) {
   currentWorkPlaneABC = abc;
 }
 
-function setWorkPlane(abc, programEnd) {
+function setWorkPlane(abc, programEnd, afterToolChange) {
   var changed = programEnd || currentWorkPlaneABC == undefined ||
     abcFormat.areDifferent(abc.x, currentWorkPlaneABC.x) || abcFormat.areDifferent(abc.y, currentWorkPlaneABC.y);
   writeStartBlocks(changed, function () {
-    writeRetract(Z);
+    // STAY does not move the table. After a tool change, positionABC runs M47
+    // with the incoming tool before unlocking or moving either rotary axis.
+    if (!afterToolChange) {
+      writeRetract(Z);
+    }
     writeIndexedPlane(abc, true);
     if (programEnd || (!currentSection.isMultiAxis() && !isPolarModeActive())) {
       onCommand(COMMAND_LOCK_MULTI_AXIS);
@@ -3286,12 +3349,12 @@ function cancelWorkPlane(force) {
 // >>>>> INCLUDED FROM include_files/writeRetract_heidenhain.cpi
 function writeRetract(axis) {
   validate(axis == Z, localize("G550 automatic retracts use the spindle axis."));
+  setTCP(false);
   if (!state.retractedZ) {
-    setTCP(false);
-    writeBlock("L M140 MB MAX"); // to the positive spindle-axis limit for indexing or parking
+    writeBlock(mFormat.format(47)); // GROB retracts the tip to the tunnel entrance and retains the plane and datum.
     zOutput.reset();
     state.retractedZ = true;
-    machineSimulation({mode:RETRACTTOOLAXIS});
+    // The PLC determines the endpoint. The Fusion machine definition has no tunnel-entrance position.
   }
 }
 // <<<<< INCLUDED FROM include_files/writeRetract_heidenhain.cpi
@@ -3311,7 +3374,6 @@ function positionABC(abc, force) {
   var c = cOutput.format(abc.z);
   if (a || b || c) {
     writeRetract(Z);
-    writeBlock(mFormat.format(47)); // OEM tunnel clearance, preserving datum shift and tilted plane
     onCommand(COMMAND_UNLOCK_MULTI_AXIS);
     writeBlock("L", a, b, c, "R0 FMAX", mFormat.format(94));
     setCurrentABC(abc); // required for machine simulation
@@ -3435,18 +3497,12 @@ function setDatumShift(position) {
 // <<<<< INCLUDED FROM include_files/initialPositioning_heidenhain.cpi
 // >>>>> INCLUDED FROM include_files/rewind.cpi
 function onMoveToSafeRetractPosition() {
-  if (!getSetting("allowCancelTCPBeforeRetracting", false)) {
-    writeRetract(Z);
-  }
-  if (state.tcpIsActive) { // cancel TCP so that tool doesn't follow rotaries
-    setTCP(false);
-  }
   writeRetract(Z);
 }
 
 /** Rotate axes to new position above reentry position */
 function onRotateAxes(_x, _y, _z, _a, _b, _c) {
-  writeBlock(mFormat.format(47)); // reconfigure at the tunnel entrance
+  writeRetract(Z);
   // position rotary axes
   xOutput.disable();
   yOutput.disable();
@@ -3819,12 +3875,31 @@ function writeProbeCycle(cycle, x, y, z) {
   validate(tool.type == TOOL_PROBE, localize("Workpiece probing requires a calibrated workpiece probe tool."));
   var probeGeometry = hasParameter("operation-strategy") && (getParameter("operation-strategy") == "probe_geometry");
   var probeOutputWorkOffset = getParameter("probe-output-work-offset", currentSection.probeWorkOffset);
+  var angularMode = currentSection.getProperty("angularAlignment", "fusion");
+  if (angularMode != "fusion") {
+    validate(cycleType == "probing-x-plane-angle" || cycleType == "probing-y-plane-angle", localize("Angular alignment requires an X or Y angular probing cycle."));
+    validate(!cycle.updateToolWear, localize("Angular alignment cannot update tool wear."));
+    probeGeometry = angularMode == "measure";
+    if (angularMode == "b") {
+      validate(!abcFormat.areDifferent(currentWorkPlaneABC.x, toRad(-90)),
+        localize("An XY edge can align B only at A-90. At A0 select two face or side-wall points in Inspect Surface."));
+      validate(getProperty("indexedProbe403"), localize("Confirm support for tilted Cycle 403 with Q312=0 and enable Indexed Cycle 403 with automatic axis selection."));
+      validate(!pendingAngular403 && currentSection.getNumberOfCycles() == 1 && getNumberOfCyclePoints() == 1,
+        localize("Use a single unpatterned angular measurement to align B."));
+      validateAngularPreset(probeOutputWorkOffset);
+    } else if (angularMode == "basic") {
+      validate(!state.twpIsActive, localize("Apply basic rotation requires an untilted setup plane."));
+      if (!probeOutputWorkOffset) {
+        probeOutputWorkOffset = currentSection.workOffset;
+      }
+    }
+  }
   if (cycleType != "probing-z" && !isSameDirection(getRotation().right, new Vector(1, 0, 0))) {
     error(localize("For this probing cycle, align the operation X and Y directions with the indexed table frame."));
     return;
   }
   if (!isSameDirection(machineConfiguration.getSpindleAxis(), currentSection.workPlane.forward)) {
-    if (!settings.probing.allowIndexingWCSProbing && currentSection.strategy == "probe") {
+    if (!settings.probing.allowIndexingWCSProbing && currentSection.strategy == "probe" && angularMode != "b" && angularMode != "measure") {
       error(localize("Updating WCS / work offset using probing is only supported by the CNC in the WCS frame."));
     }
   }
@@ -4114,41 +4189,58 @@ function writeProbeCycle(cycle, x, y, z) {
     }
     break;
   case "probing-x-plane-angle":
-    Q263 = formatQword("Q263", xyzFormat.format(surfaceCoordinateX), "1ST POINT 1ST AXIS");
-    Q264 = formatQword("Q264", xyzFormat.format(y + (cycle.probeSpacing / 2)), "1ST POINT 2ND AXIS");
-    Q265 = formatQword("Q265", xyzFormat.format(surfaceCoordinateX), "2ND POINT 1ST AXIS");
-    Q266 = formatQword("Q266", xyzFormat.format(y - (cycle.probeSpacing / 2)), "2ND POINT 2ND AXIS");
-    var Q312 = getCompensationAxis() > 0 ? formatQword("Q312", xyzFormat.format(getCompensationAxis()), "COMPENSATION AXIS") : "";
-    var Q337 = formatQword("Q337", xyzFormat.format(1), "SET TO ZERO");
-
-    if (probeGeometry) {
-      writeBlock([("TCH PROBE 420 " + localize("MEASURE ANGLE")), Q263, Q264, Q265, Q266, Q272, Q267, Q261, Q320, Q260, Q301, Q281].join(EOL_));
+  case "probing-y-plane-angle":
+    var alongY = cycleType == "probing-x-plane-angle";
+    var half = cycle.probeSpacing / 2;
+    // Keep the legacy point order for existing operations. Explicit settings
+    // use a positive baseline, so a square edge has reference 0 or +90.
+    var stepY = angularMode == "fusion" ? half : -half;
+    Q263 = probeQ(263, alongY ? surfaceCoordinateX : x - half, "1ST POINT 1ST AXIS");
+    Q264 = probeQ(264, alongY ? y + stepY : surfaceCoordinateY, "1ST POINT 2ND AXIS");
+    var Q265 = probeQ(265, alongY ? surfaceCoordinateX : x + half, "2ND POINT 1ST AXIS");
+    var Q266 = probeQ(266, alongY ? y - stepY : surfaceCoordinateY, "2ND POINT 2ND AXIS");
+    Q272 = probeQ(272, alongY ? 1 : 2, "MEASURING AXIS");
+    var points = [Q263, Q264, Q265, Q266, Q272, Q267, Q261, Q320, Q260, Q301];
+    var reference = alongY ? 90 : 0;
+    if (angularMode != "fusion") {
+      validate(half > 0 && xyzFormat.areDifferent(2 * half, 0), localize("Use positive spacing between the angular contacts."));
+      validate(cycle.nominalAngle == undefined || Math.abs(Math.sin(toRad(cycle.nominalAngle - reference))) < 1e-6,
+        localize("Explicit angular alignment requires a nominal edge along X or Y of the posted probing frame."));
+    }
+    var compensation = angularMode == "fusion" ? getCompensationAxis() : (angularMode == "b" ? 0 : -1);
+    var checkAngle = angularMode != "fusion" && cycle.angleAskewAction == "stop-message";
+    if (probeGeometry || checkAngle || (angularMode != "fusion" && cycle.printResults)) {
+      writeBlock(["TCH PROBE 420 " + localize("MEASURE ANGLE")].concat(points, [Q281]).join(EOL_));
       logFileName = (cycle.printResults > 0) ? "TCHPR420.TXT" : undefined;
-    } else {
-      if (getCompensationAxis() < 0) {
-        writeBlock([("TCH PROBE 400 " + localize("BASIC ROTATION")), Q263, Q264, Q265, Q266, Q272, Q267, Q261, Q320, Q260, Q301, Q307, Q305].join(EOL_));
-      } else {
-        writeBlock([("TCH PROBE 403 " + localize("ROT IN ROTARY AXIS")), Q263, Q264, Q265, Q266, Q272, Q267, Q261, Q320, Q260, Q301, Q312, Q337, Q305, Q303, Q380].join(EOL_));
+      if (angularMode != "fusion") {
+        writeBlock("Q150 = ATAN ( TAN ( Q150 - " + reference + " ) )", formatComment("SIGNED EDGE ANGLE ERROR DEG"));
+        if (checkAngle) {
+          validate(isFinite(cycle.toleranceAngle) && cycle.toleranceAngle >= 0, localize("Specify a nonnegative angular tolerance."));
+          writeBlock("QL61 = ABS ( Q150 )");
+          writeBlock('FN 11: IF QL61 GT', cycle.toleranceAngle.toFixed(3), 'GOTO LBL "ERROR_OUT_OF_TOLERANCE"');
+          outputErrorLabel = true;
+        }
       }
     }
-    break;
-  case "probing-y-plane-angle":
-    Q263 = formatQword("Q263", xyzFormat.format(x - (cycle.probeSpacing / 2)), "1ST POINT 1ST AXIS");
-    Q264 = formatQword("Q264", xyzFormat.format(surfaceCoordinateY), "1ST POINT 2ND AXIS");
-    Q265 = formatQword("Q265", xyzFormat.format(x + (cycle.probeSpacing / 2)), "2ND POINT 1ST AXIS");
-    Q266 = formatQword("Q266", xyzFormat.format(surfaceCoordinateY), "2ND POINT 2ND AXIS");
-    Q272 = formatQword("Q272", xyzFormat.format(2), "MEASURING AXIS");
-    var Q312 = getCompensationAxis() > 0 ? formatQword("Q312", xyzFormat.format(getCompensationAxis()), "COMPENSATION AXIS") : "";
-    var Q337 = formatQword("Q337", xyzFormat.format(1), "SET TO ZERO");
-
     if (probeGeometry) {
-      writeBlock([("TCH PROBE 420 " + localize("MEASURE ANGLE")), Q263, Q264, Q265, Q266, Q272, Q267, Q261, Q320, Q260, Q301, Q281].join(EOL_));
-      logFileName = (cycle.printResults > 0) ? "TCHPR420.TXT" : undefined;
+      break;
+    }
+    if (compensation < 0) {
+      if (angularMode == "basic") {
+        Q307 = probeQ(307, reference, "PRESET ROTATION ANG.");
+      }
+      writeBlock(["TCH PROBE 400 " + localize("BASIC ROTATION")].concat(points, [Q307, Q305]).join(EOL_));
     } else {
-      if (getCompensationAxis() < 0) {
-        writeBlock([("TCH PROBE 400 " + localize("BASIC ROTATION")), Q263, Q264, Q265, Q266, Q272, Q267, Q261, Q320, Q260, Q301, Q307, Q305].join(EOL_));
+      if (angularMode == "b") {
+        Q305 = probeQ(305, currentSection.workOffset, "SETUP PRESET");
+        Q380 = probeQ(380, reference, "REFERENCE ANGLE");
+      }
+      var rotaryCycle = ["TCH PROBE 403 " + localize("ROT IN ROTARY AXIS")].concat(points,
+        [probeQ(312, compensation, "COMPENSATION AXIS"), probeQ(337, 1, "SET TO ZERO"), Q305, Q303, Q380]);
+      if (angularMode == "b") {
+        pendingAngular403 = rotaryCycle;
       } else {
-        writeBlock([("TCH PROBE 403 " + localize("ROT IN ROTARY AXIS")), Q263, Q264, Q265, Q266, Q272, Q267, Q261, Q320, Q260, Q301, Q312, Q337, Q305, Q303, Q380].join(EOL_));
+        writeBlock(rotaryCycle.join(EOL_));
       }
     }
     break;
@@ -4469,6 +4561,170 @@ function validateProbeResult(probeGeometry, QLvalue) {
   return probeGeometry && QLvalue != undefined && (cycle.outOfPositionAction && cycle.outOfPositionAction == "stop-message");
 }
 
+function validateAngularPreset(target) {
+  validate(currentSection.workOffset > 0 && (target == 0 || target == currentSection.workOffset),
+    localize("Align B axis requires a numbered setup preset and the same probing output preset."));
+  validate(sameTablePosition(currentWorkPlaneABC, new Vector(currentWorkPlaneABC.x, 0, 0)),
+    localize("Start Align B axis at programmed B0. The alignment establishes B zero in the setup preset."));
+}
+
+var checkSideAlignment = false;
+var checkAngularPreset = false;
+var pendingAngular403;
+var angularSurfacePauseWritten = false;
+
+function runAngular403(words) {
+  writeBlock(mFormat.format(45), formatComment("UNCLAMP B"));
+  writeBlock(words.join(EOL_));
+  writeBlock(mFormat.format(65), formatComment("CLAMP B"));
+  state.retractedZ = false;
+  finishAngularAlignment();
+}
+
+function finishAngularAlignment() {
+  // Retract before loading the modified preset.
+  writeRetract(Z);
+  currentWorkOffset = undefined;
+  writeWCS();
+  writeBlock("FN 20: WAIT FOR SYNC");
+  writeBlock("FN 18: SYSREAD QL63 = ID270 NR1 IDX5");
+  writeBlock("QL61 = ABS ( QL63 )");
+  writeBlock("QL61 = ABS ( QL61 - 360 * INT ( ( QL61 + 180 ) / 360 ) )");
+  writeBlock('FN 11: IF QL61 GT +0.001 GOTO LBL "B_ALIGNMENT_PRESET"');
+  checkAngularPreset = true;
+  forceWorkPlane();
+  forceAny();
+}
+
+function measureAngularSurfacePair(points, face, clearance, baseline) {
+  for (var j = 0; j < points.length; ++j) {
+    var pt = points[j];
+    var coordinate = face ? pt.p.z : pt.p.x;
+    // Inspection limits are signed distances along the outward surface normal.
+    var upper = getParameter("operation:inspectUpperTolerance", 0);
+    var lower = getParameter("operation:inspectLowerTolerance", 0);
+    var low = coordinate + Math.min(-pt.sign * upper, -pt.sign * lower);
+    var high = coordinate + Math.max(-pt.sign * upper, -pt.sign * lower);
+    writeBlock(["TCH PROBE 427 MEASURE COORDINATE", probeQ(263, pt.p.x, "1ST POINT 1ST AXIS"),
+      probeQ(264, pt.p.y, "1ST POINT 2ND AXIS"), probeQ(261, pt.p.z, "MEASURING HEIGHT"),
+      probeQ(320, pt.clearance, "SET-UP CLEARANCE"), probeQ(272, pt.axis, "MEASURING AXIS"),
+      probeQ(267, pt.sign, "TRAVERSE DIRECTION"), probeQ(260, clearance, "CLEARANCE HEIGHT"),
+      probeQ(281, 0, "MEASURING LOG"), probeQ(288, pt.stop ? high : 0, "MAXIMUM DIMENSION"),
+      probeQ(289, pt.stop ? low : 0, "MINIMUM DIMENSION"), probeQ(309, pt.stop ? 1 : 0, "STOP IF OUTSIDE"),
+      probeQ(330, 0, "TOOL")].join(EOL_));
+    if (j == 0) {
+      writeBlock("FN 0: QL60 = Q160", formatComment("FIRST CONTACT"));
+    }
+  }
+  // A positive right-hand rotation about Y raises X along +Z and lowers Z along +X.
+  writeBlock("Q150 = ATAN ( (" + (face ? "QL60 - Q160" : "Q160 - QL60") + ") / " +
+    xyzFormat.format(baseline) + " )", formatComment("SIGNED B ANGLE ERROR DEG"));
+}
+
+function inspectionCycleVector(index, names, scale) {
+  var components = [];
+  for (var i = 0; i < names.length; ++i) {
+    var value = currentSection.getCycleParameter(index, names[i]);
+    validate(typeof value == "number" && isFinite(value), localize("The inspection pair requires nominal points and normals."));
+    components.push(value * scale);
+  }
+  return new Vector(components[0], components[1], components[2]);
+}
+
+function writeAngularSurfacePair(mode, abc, initialPosition) {
+  validate(mode == "b" || mode == "measure", localize("For Apply basic rotation use an X/Y angular Probe WCS operation."));
+  validate(!abcFormat.areDifferent(abc.x, 0), localize("Two-point G550 face and side-wall inspection requires A0."));
+  validate(currentSection.getNumberOfCycles() == 2 && currentSection.getNumberOfCyclesWithId("inspect") == 2 && !currentSection.isPatterned(), localize("Select exactly two inspection points in one unpatterned Inspect Surface operation."));
+  validate(!xyzFormat.areDifferent(getParameter("operation:inspectSurfaceOffset", 0), 0), localize("Select the nominal reference surface with zero inspection surface offset."));
+  if (mode == "b") {
+    validateAngularPreset(currentSection.workOffset);
+  }
+  var rotation = getRotation();
+  // Section cycle parameters are in the source section unit, unlike cycle callbacks.
+  var lengthScale = toPreciseUnit(1, currentSection.getUnit());
+  var points = [];
+  for (var i = 0; i < 2; ++i) {
+    var direction = rotation.multiply(inspectionCycleVector(i, ["nominalI", "nominalJ", "nominalK"], 1)).normalized;
+    var point = rotation.multiply(inspectionCycleVector(i, ["nominalX", "nominalY", "nominalZ"], lengthScale));
+    var front = Math.abs(direction.z) > 0.999999;
+    validate(front || Math.abs(direction.x) > 0.999999, localize("Probe the face along Z or the side wall along X."));
+    var axis = front ? 3 : 1;
+    var sign = (front ? direction.z : direction.x) > 0 ? -1 : 1;
+    var approachClearance = currentSection.getCycleParameter(i, "probeClearance");
+    validate(typeof approachClearance == "number" && isFinite(approachClearance) && approachClearance >= 0, localize("Inspection probe clearance must be nonnegative."));
+    points.push({p:point, axis:axis, sign:sign,
+      clearance:approachClearance * lengthScale, stop:currentSection.getCycleParameter(i, "outOfPositionAction") == "stop-message"});
+  }
+  var first = points[0], second = points[1];
+  var face = first.axis == 3;
+  validate(first.axis == second.axis && first.sign == second.sign && !xyzFormat.areDifferent(first.p.y, second.p.y) &&
+    !xyzFormat.areDifferent(face ? first.p.z : first.p.x, face ? second.p.z : second.p.x),
+    localize("Select two points on one nominal face at the same Y, with matching probe directions."));
+  var baseline = face ? second.p.x - first.p.x : second.p.z - first.p.z;
+  validate(xyzFormat.areDifferent(baseline, 0), localize("Separate the face points in X or the side-wall points in Z."));
+  // A positive baseline makes the result independent of Fusion selection order.
+  if (baseline < 0) {
+    points.reverse();
+    baseline = -baseline;
+  }
+  var clearance = initialPosition.z + tool.diameter / 2;
+  validate(clearance > Math.max(first.p.z, second.p.z) + tool.diameter / 2,
+    localize("Set the inspection clearance above both contacts and clear of the fixture during table rotation."));
+  var limit = getProperty("sideBAlignmentLimit");
+  if (mode == "b" && !face) {
+    validate(isFinite(limit) && limit >= 0.001 && limit < 90,
+      localize("Set a commissioned side-wall B correction limit below 90 degrees after verifying FN 25 and the active preset on this G550, or select Measure angle only."));
+  }
+  writeComment(face ? "B ANGLE FROM Z CONTACTS ACROSS X" : "B ANGLE FROM X CONTACTS AT TWO Z DEPTHS");
+  writeRetract(Z);
+  if (getProperty("commissioningMode") && !angularSurfacePauseWritten) {
+    writeComment("VERIFY PROBE ACTIVE AND NATIVE CYCLE CLEARANCE BEFORE START");
+    onCommand(COMMAND_STOP);
+    angularSurfacePauseWritten = true;
+  }
+  if (mode == "measure" || !face || first.stop || second.stop) {
+    measureAngularSurfacePair(points, face, clearance, baseline);
+  }
+  if (mode == "b") {
+    if (face) {
+      runAngular403(["TCH PROBE 403 ROT IN ROTARY AXIS", probeQ(263, points[0].p.x, "1ST POINT 1ST AXIS"),
+        probeQ(264, points[0].p.y, "1ST POINT 2ND AXIS"), probeQ(265, points[1].p.x, "2ND POINT 1ST AXIS"),
+        probeQ(266, points[1].p.y, "2ND POINT 2ND AXIS"), probeQ(272, 3, "MEASURING AXIS"),
+        probeQ(267, first.sign, "TRAVERSE DIRECTION"), probeQ(261, first.p.z, "MEASURING HEIGHT"),
+        probeQ(320, Math.max(first.clearance, second.clearance), "SET-UP CLEARANCE"), probeQ(260, clearance, "CLEARANCE HEIGHT"),
+        probeQ(301, 1, "MOVE TO CLEARANCE"), probeQ(312, 5, "B AXIS"), probeQ(337, 1, "SET TO ZERO"),
+        probeQ(305, currentSection.workOffset, "SETUP PRESET"), probeQ(303, 1, "PRESET TABLE"), probeQ(380, 0, "REFERENCE ANGLE")]);
+    } else {
+      state.retractedZ = false;
+      writeRetract(Z);
+      // TCP is off, PLANE is reset, A and displayed B are zero. Derive
+      // the sign from the machine definition's tool direction for positive B.
+      var bDirection = machineConfiguration.getDirection(new Vector(0, Math.PI / 2, 0)).x;
+      validate(Math.abs(bDirection) > 0.999999, localize("Side-wall alignment requires the G550 B-about-Y kinematics."));
+      writeBlock("QL61 = ABS ( Q150 )");
+      writeBlock("FN 11: IF QL61 GT", limit.toFixed(3), 'GOTO LBL "B_ALIGNMENT_LIMIT"');
+      writeBlock("QL62 =", bDirection > 0 ? "+Q150" : "-Q150", formatComment("B CORRECTION DEG"));
+      writeBlock(mFormat.format(45), formatComment("UNCLAMP B"));
+      writeBlock("L B+QL62 R0 F60 M94");
+      writeBlock(mFormat.format(65), formatComment("CLAMP B"));
+      measureAngularSurfacePair(points, false, clearance, baseline);
+      state.retractedZ = false;
+      writeRetract(Z);
+      writeBlock("QL61 = ABS ( Q150 )", formatComment("RESIDUAL ANGLE DEG"));
+      writeBlock('FN 11: IF QL61 GT +0.01 GOTO LBL "B_ALIGNMENT_RESIDUAL"');
+      writeBlock("FN 20: WAIT FOR SYNC");
+      writeBlock("FN 18: SYSREAD QL63 = ID270 NR1 IDX5", formatComment("CURRENT B IN ACTIVE FRAME"));
+      writeBlock("FN 25: PRESET = B/+QL63/+0");
+      checkSideAlignment = true;
+      finishAngularAlignment();
+    }
+  } else {
+    state.retractedZ = false;
+    writeRetract(Z);
+    forceAny();
+  }
+}
+
 function getCompensationAxis() {
   var axes = [machineConfiguration.getAxisU(), machineConfiguration.getAxisV(), machineConfiguration.getAxisW()];
   for (var i = 0; i < axes.length; ++i) {
@@ -4499,8 +4755,11 @@ function saveProbeLog(file, suffix) {
 
 function writeProbeLog() {
   if (isProbeOperation()) {
-    currentWorkOffset = undefined; // force WCS output
-    writeWCS();
+    var mode = currentSection.getProperty("angularAlignment", "fusion");
+    if (mode == "fusion" || mode == "basic") {
+      currentWorkOffset = undefined;
+      writeWCS();
+    }
     if (logFileName != undefined) {
       saveProbeLog(logFileName, "");
       logFileName = undefined;
@@ -4555,7 +4814,13 @@ function inspectionRecord(text) {
 function inspectionStartProgram() {
   for (var i = 0; i < getNumberOfSections(); ++i) {
     var section = getSection(i);
-    if (isInspectionOperation(section)) {
+    var mode = section.getProperty("angularAlignment", "fusion");
+    if (mode != "fusion") {
+      validate(["measure", "basic", "b"].indexOf(mode) >= 0 && section.getTool().type == TOOL_PROBE && !section.isMultiAxis() &&
+        (isInspectionOperation(section) || section.hasCycle("probing-x-plane-angle") || section.hasCycle("probing-y-plane-angle")),
+        localize("Angular alignment requires a fixed-axis angular probing operation or a two-point Inspect Surface operation."));
+    }
+    if (isInspectionOperation(section) && mode == "fusion") {
       validate(section.getTool().type == TOOL_PROBE && !section.isMultiAxis(), localize("Surface inspection requires a workpiece probe and a fixed or indexed probe orientation."));
       if (!inspection.results) {
         var stem = (programName || "G550").replace(/[^a-zA-Z0-9_]/g, "_");
@@ -4715,6 +4980,10 @@ function inspectSurfacePoint(cycle, x, y, z) {
 }
 
 function onLiveAlignment() {
+  for (var i = 0; i < getNumberOfSections(); ++i) {
+    validate(getSection(i).getProperty("angularAlignment", "fusion") == "fusion",
+      localize("Use Fusion operation for offline Part Alignment so all its inspection points are included in the MSR."));
+  }
   validate(inspection.results && !hasNextRecord() && getCurrentSectionId() == -1 && inspection.lastFinishedSection == getNumberOfSections() - 1,
     localize("Post the part-alignment inspection as a separate NC program. Import the MSR file into Fusion and apply the alignment before posting the following machining operations."));
   if (!inspection.offlineAlignment) {

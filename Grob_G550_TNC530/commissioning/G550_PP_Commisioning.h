@@ -43,12 +43,12 @@
 40 ; 03 Load T100 and preselect T101
 41 ; ATC runs. Expect T100 in spindle and T101 preselected.
 42 M0 ; NEXT 03 Load T100 and preselect T101
-43 ; First tool load goes directly to M48.
-44 M48
+43 ; M47 presents the tool before the first load.
+44 M47
 45 TOOL CALL 100 Z S200
 46 M126
 47 TOOL DEF 101
-48 L M140 MB MAX F300
+48 ; Check tunnel clearance with the incoming tool at M47.
 49 PLANE RESET STAY
 50 M47
 51 M11
@@ -199,17 +199,17 @@
 181 CYCL DEF 9.1 DWELL 5
 182 M9
 183 ; 20 Load T101 and approach air zero
-184 ; M47 presents T100 at M1. M48, load T101 and index.
+184 ; M47 presents T100 at M1. Resume to load T101 and index.
 185 M0 ; NEXT 20 Load T101 and approach air zero
 186 M5
 187 M9
 188 FUNCTION RESET TCPM
-189 M47
-190 M1
-191 M48
+189 ; Inspect T100 at the tunnel entrance.
+190 M47
+191 M1
 192 TOOL CALL 101 Z S200
 193 M126
-194 L M140 MB MAX F300
+194 ; Check tunnel clearance with the incoming tool at M47.
 195 PLANE RESET STAY
 196 M47
 197 M11
@@ -594,17 +594,17 @@
 406 M5
 407 M9
 408 ; 40 Change to T100 at same attitude
-409 ; Inspect T101 at M1. M48, load T100, restore A-10 B+15.
+409 ; Inspect T101 at M1. Load T100, restore A-10 B+15.
 410 M0 ; NEXT 40 Change to T100 at same attitude
 411 M5
 412 M9
 413 FUNCTION RESET TCPM
-414 M47
-415 M1
-416 M48
+414 ; Check that the A-10 B+15 plane is still active at M1.
+415 M47
+416 M1
 417 TOOL CALL 100 Z S200
 418 M126
-419 L M140 MB MAX F300
+419 ; Check tunnel clearance with the incoming tool at M47.
 420 PLANE AXIAL A-10 B+15 STAY
 421 M47
 422 M11
@@ -742,12 +742,12 @@
 537 M5
 538 M9
 539 FUNCTION RESET TCPM
-540 M47
-541 M1
-542 M48
+540 ; Inspect T100 before loading the probe.
+541 M47
+542 M1
 543 TOOL CALL 102 Z S50
 544 M126
-545 L M140 MB MAX F300
+545 ; Check tunnel clearance with the incoming tool at M47.
 546 PLANE RESET STAY
 547 M47
 548 M11
